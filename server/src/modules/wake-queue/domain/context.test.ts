@@ -155,3 +155,23 @@ describe("context compaction wakes", () => {
     expect(wakeMustNotJoinActiveRun(comment, { issueId: "issue-1", wakeCommentId: "comment-2" }, false)).toBe(false);
   });
 });
+
+describe("disposition repair wakes", () => {
+  // RNH-39 (2026-12-08): a reopen comment merged into a scheduled repair and
+  // was dropped when the repair was cancelled as superseded.
+  it("never share a run with another wake, in either order", async () => {
+    const { wakeMustNotJoinActiveRun, isDispositionRepairWakeContext } = await import("./context.js");
+    const legacyRepair = { issueId: "issue-1", retryReason: "issue_disposition_repair",
+      legacyDispositionEpisode: { id: "run-1", attempt: 1, maxAttempts: 5 } };
+    const mergedRepair = { issueId: "issue-1", source: "issue.comment.reopen", wakeReason: "issue_reopened_via_comment",
+      retryReason: "issue_disposition_repair", dispositionRepairFingerprint: "legacy_disposition:v1:abc" };
+    const comment = { issueId: "issue-1", wakeCommentId: "comment-1" };
+    expect(isDispositionRepairWakeContext(legacyRepair)).toBe(true);
+    expect(isDispositionRepairWakeContext(mergedRepair)).toBe(true);
+    expect(isDispositionRepairWakeContext(comment)).toBe(false);
+    expect(wakeMustNotJoinActiveRun(legacyRepair, comment, false)).toBe(true);
+    expect(wakeMustNotJoinActiveRun(mergedRepair, comment, false)).toBe(true);
+    expect(wakeMustNotJoinActiveRun(comment, legacyRepair, false)).toBe(true);
+    expect(wakeMustNotJoinActiveRun(legacyRepair, mergedRepair, false)).toBe(false);
+  });
+});

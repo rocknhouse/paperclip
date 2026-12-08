@@ -113,6 +113,19 @@ export async function legacyDispatchSuppressedRunNeverLaunched(db: Db, run: Pick
   return !started;
 }
 
+/** The result the disposition-repair dispatch gate records when it cancels a
+ * legacy run. The gate runs after admission but before adapter bootstrap, so
+ * the stop is an expected control-plane decision and no provider work started.
+ * Without this the run read as an unexplained stop (`source: unknown`,
+ * `expected: false`), which held it for reconciliation and blocked the task. */
+export function legacyDispositionRepairSuppressedResult(reason: string, at: Date): Record<string, unknown> {
+  return {
+    cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
+      reason: `Disposition repair suppressed: ${reason}`.slice(0, 512), recordedAt: at.toISOString() },
+    executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: at.toISOString() },
+  };
+}
+
 /** Both dispatch cancellation policies require this same retained-evidence
  * proof. Each caller still owns its terminal status and admission receipt. */
 export function noRetainedExecutionPredicate() {
