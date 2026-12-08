@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -93,6 +93,24 @@ export function executionStartedEventPredicate() {
   return or(isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType,
     ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, "harness.ready", "session.started",
       "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"]));
+}
+
+/** A legacy run the disposition-repair dispatch gate cancelled. That gate
+ * cancels after admission but before the adapter is invoked, so the run never
+ * had a provider process to stop. The error code only selects the case; the
+ * proof is the absence of every process, session and execution-start record.
+ * Without it, every later message waits for a stop record that can never be
+ * written (`process_identity_missing`). */
+export async function legacyDispatchSuppressedRunNeverLaunched(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "runtimeMode" | "status" | "errorCode" | "processPid" | "processGroupId" | "processStartedAt" |
+  "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "sessionIdAfter">): Promise<boolean> {
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || run.errorCode !== "legacy_disposition_repair_suppressed") return false;
+  if (run.processPid || run.processGroupId || run.processStartedAt || run.nativeIssueId || run.nativeSessionId ||
+    run.runnerInstanceId || run.sessionIdAfter) return false;
+  const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(),
+  )).limit(1);
+  return !started;
 }
 
 /** Both dispatch cancellation policies require this same retained-evidence
