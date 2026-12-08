@@ -177,6 +177,34 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(retryBlocked).toEqual(retry === null ? [] : [retry]);
   });
 
+  it.each([
+    // RNH-85: disposition repair cancelled a legacy claude_local run before the
+    // adapter was invoked. No process ever existed, so its stop could never be
+    // recorded, and every later message waited on process_identity_missing.
+    { shape: "the dispatch gate cancelled before the adapter was invoked", errorCode: "legacy_disposition_repair_suppressed", blocked: [] },
+    { shape: "the dispatch gate cancelled after an adapter invocation", errorCode: "legacy_disposition_repair_suppressed", invoked: true,
+      blocked: ["process_identity_missing"] },
+    { shape: "the dispatch gate cancelled with a recorded session", errorCode: "legacy_disposition_repair_suppressed", session: true,
+      blocked: ["process_identity_missing"] },
+    // The error code selects the case; any other cancellation keeps the hold.
+    { shape: "another cancellation without a process record", errorCode: "cancelled", blocked: ["process_identity_missing"] },
+  ] as Array<{ shape: string; errorCode: string; invoked?: boolean; session?: boolean; blocked: string[] }>)(
+    "admits a message after a legacy run when $shape only without launch evidence", async ({ errorCode, invoked, session, blocked: expected }) => {
+    const f = await seed();
+    await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, f.agentId));
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "cancelled", errorCode, processPid: null,
+      nativeIssueId: null, startedAt: new Date("2026-09-11T09:59:58Z"), executionStage: "settled",
+      sessionIdAfter: session ? "legacy-session" : null }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    await db.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation" })
+      .where(eq(issueRecoveryActions.fingerprint, f.sourceRunId));
+    if (invoked) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId,
+      seq: 1, eventType: "adapter.invoke", stream: "system", level: "info", message: "adapter invocation", payload: {} });
+    const { result, blocked } = await readAdmission(f, false);
+    if (expected.length === 0) expect(result).not.toBeNull();
+    else expect(result).toBeNull();
+    expect(blocked).toEqual(expected);
+  });
   it("keeps admission and the complete locked session profile while omitting prompt data", async () => {
     const f = await seed();
     const payload = randomBytes(128 * 1024).toString("base64");
