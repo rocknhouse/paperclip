@@ -16,6 +16,8 @@ export interface LegacyContinuationInput {
     ownedLifecycle: boolean;
     conversation: boolean;
     agentInvokable: boolean;
+    /** A person acted on the task after the run finished; that action's own wake owns the next turn. */
+    personFollowUp?: boolean;
   };
 }
 export interface LegacyDispositionEpisode {
@@ -94,6 +96,7 @@ export function decideLegacyContinuation(input: LegacyContinuationInput):
     [gates.budgetBlocked, "budget_blocked"], [gates.pendingWait, "durable_wait"],
     [gates.activeExecution, "existing_execution"], [gates.ownedLifecycle, "owned_lifecycle"],
     [gates.conversation, "conversation"],
+    [gates.personFollowUp === true, "person_follow_up"],
     [!gates.agentInvokable || ["paused", "terminated", "pending_approval"].includes(agent.status), "agent_not_invokable"],
   ] as const) if (blocked) return { kind: "skip", reason };
   if (episode.attempt >= episode.maxAttempts) return { kind: "exhausted", attempt: episode.attempt, maxAttempts: episode.maxAttempts };

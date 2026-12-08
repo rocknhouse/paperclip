@@ -76,6 +76,22 @@ export function hasInteractionContinuationWakeContext(contextSnapshot: Record<st
  * attests exactly one conversation, so a reply from another conversation on
  * the same issue queues as its own wake.
  */
+/**
+ * A disposition repair is speculative recovery: dispatch suppresses it when
+ * the task gained a disposition or a person acted on it. A repair and any
+ * other wake (a person's comment) never share a run, in either arrival order,
+ * or that suppression drops the other wake with it (RNH-39, 2026-12-08: a
+ * reopen comment merged into a scheduled repair that was later cancelled as
+ * superseded). The other wake waits behind the repair and is promoted when the
+ * repair releases the task.
+ */
+export function isDispositionRepairWakeContext(context: unknown): boolean {
+  const parsed = parseObject(context);
+  return readNonEmptyString(parsed.retryReason) === "issue_disposition_repair" ||
+    Boolean(readNonEmptyString(parsed.dispositionRepairFingerprint)) ||
+    Boolean(readNonEmptyString(parseObject(parsed.legacyDispositionEpisode).id));
+}
+
 export function wakeMustNotJoinActiveRun(
   activeRunContext: unknown,
   wakeContext: Record<string, unknown>,
@@ -84,6 +100,7 @@ export function wakeMustNotJoinActiveRun(
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
+    isDispositionRepairWakeContext(activeRunContext) !== isDispositionRepairWakeContext(wakeContext) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);

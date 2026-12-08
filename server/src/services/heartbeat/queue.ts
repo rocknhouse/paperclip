@@ -223,7 +223,7 @@ import type { budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
-import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
+import { hasRetainedExternalChatRetry, isDispositionRepairWakeContext, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 
@@ -5374,9 +5374,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // A reviewed chat run attests one conversation, so never fold another
     // conversation's reply into it; that reply queues its own run instead.
+    // A disposition repair can be suppressed at dispatch; it never shares a
+    // run with another wake (a person's comment), which would be dropped too.
     const coalescedTargetRun = rawCoalescedTarget &&
       (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
-        wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
+        wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot) ||
+        isDispositionRepairWakeContext(rawCoalescedTarget.contextSnapshot) !==
+          isDispositionRepairWakeContext(enrichedContextSnapshot))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
 

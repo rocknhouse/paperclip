@@ -8,6 +8,10 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { legacyDispositionRepairSuppressedResult } from "../services/pre-dispatch-execution-evidence.js";
+import { cancellationResultJson } from "../services/run-cancellation.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { PERSON_FOLLOW_UP_GRACE_MS } from "../services/recovery/person-follow-up.js";
 
 describe("legacy continuation persisted authority", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -367,5 +371,77 @@ describe("legacy continuation persisted authority", () => {
     expect(await f.runs()).toHaveLength(2);
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1 } });
+  });
+
+  // RNH-118, RNH-124 (2026-12-08): the disposition-repair dispatch gate
+  // cancelled a running legacy repair before adapter bootstrap. The stop read
+  // as unexplained, so a reconciliation hold settled the task as blocked.
+  it.each([
+    { shape: "records the gate's result", recorded: true, invoked: false, held: false },
+    { shape: "predates the recorded result", recorded: false, invoked: false, held: false },
+    { shape: "has an adapter invocation", recorded: true, invoked: true, held: true },
+  ])("does not block the task after the repair gate suppressed a run that $shape", async ({ recorded, invoked, held }) => {
+    // Two charged failures in the chain: bootstrap evidence alone would not exempt the run.
+    const f = await fixture({ executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } });
+    const [running] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), finishedAt: null,
+      resultJson: null }).where(eq(heartbeatRuns.id, f.runId)).returning();
+    if (invoked) {
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId,
+        seq: 1, eventType: "adapter.invoke" });
+      await db.update(heartbeatRuns).set({ nextEventSeq: 2 }).where(eq(heartbeatRuns.id, f.runId));
+    }
+    const finishedAt = new Date();
+    const errorCode = "legacy_disposition_repair_suppressed", error = "Disposition repair suppressed: recorded_disposition";
+    const resultJson = cancellationResultJson(running, "cancelled",
+      recorded ? legacyDispositionRepairSuppressedResult("recorded_disposition", finishedAt) : undefined, errorCode, error);
+    await terminalizeLegacyExecution({ db, run: running, status: "cancelled", fromStatuses: ["running"],
+      patch: { finishedAt, errorCode, error, resultJson }, reconcileIfNeeded: true });
+    const run = (await f.runs()).find(r => r.id === f.runId)!;
+    expect(run).toMatchObject({ status: "cancelled", errorCode });
+    if (recorded) expect(run.resultJson?.cancellation).toMatchObject({ source: "control_plane", expected: true });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(held);
+    expect((await f.actions()).length > 0).toBe(held);
+    await settleUnrecoverableExecutions(db);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    if (!held) expect(issue.status).toBe("in_progress");
+  });
+
+  // RNH-118 (2026-12-08): accepting the card the run left set the task to
+  // todo one commit before the accept's own wake. A pass in between scheduled
+  // a repair of the run that had recorded that card as its disposition.
+  it.each([
+    { action: "accepts a card that wakes the assignee", follow: "card", policy: "wake_assignee_on_accept", skipped: true },
+    { action: "answers a question", follow: "answer", policy: "wake_assignee", skipped: true },
+    { action: "comments", follow: "comment", skipped: true },
+    { action: "accepts a card that wakes no one", follow: "card", policy: "none", skipped: false },
+    { action: "commented before the run finished", follow: "early-comment", skipped: false },
+    { action: "commented before the grace window", follow: "old-comment", skipped: false },
+  ])("leaves the next turn to the person's own wake when the person $action", async ({ follow, policy, skipped }) => {
+    const f = await fixture();
+    const old = follow === "old-comment";
+    const finishedAt = new Date(Date.now() - (old ? PERSON_FOLLOW_UP_GRACE_MS + 60_000 : 5_000));
+    await db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, f.runId));
+    const at = follow === "early-comment" ? new Date(finishedAt.getTime() - 1_000)
+      : old ? new Date(finishedAt.getTime() + 30_000) : new Date();
+    if (follow.endsWith("comment")) await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: "fixture-owner", body: "Go ahead.", createdAt: at });
+    else await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: follow === "answer" ? "ask_user_questions" : "request_confirmation",
+      status: follow === "answer" ? "answered" : "accepted", continuationPolicy: policy, resolvedByUserId: "fixture-owner",
+      resolvedAt: at, payload: { version: 1, prompt: "Continue?" } });
+    expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe(skipped ? "skipped" : "queued");
+    expect(await f.runs()).toHaveLength(skipped ? 1 : 2);
+  });
+  it("suppresses a queued repair at dispatch once a person acts on the task", async () => {
+    const f = await fixture();
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 5_000) }).where(eq(heartbeatRuns.id, f.runId));
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const repair = (await f.runs()).find(r => r.id !== f.runId)!;
+    expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBeNull();
+    await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation",
+      status: "accepted", continuationPolicy: "wake_assignee_on_accept", resolvedByUserId: "fixture-owner",
+      resolvedAt: new Date(), payload: { version: 1, prompt: "Continue?" } });
+    expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBe("person_follow_up");
+    expect((await f.actions())[0].attemptCount).toBe(1);
   });
 });
