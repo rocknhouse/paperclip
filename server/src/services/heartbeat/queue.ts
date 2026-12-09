@@ -150,6 +150,7 @@ import {
   withQueuedCommentIdsInRunContext,
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
+import { ASSIGNED_WORK_INVARIANT_SOURCE } from "../recovery/assigned-work-dispatch-gate.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
@@ -273,6 +274,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string,
     options?: { errorCode?: string; resultJson?: Record<string, unknown> }) => Promise<unknown>;
+  /** A wake was deferred behind this scheduled run: drop the run now if its dispatch gate would. */
+  releaseScheduledRunAheadOfDeferredWake?: (runId: string) => Promise<unknown>;
   cancelActiveForAgentInternal: (agentId: string, reason: string) => Promise<unknown>;
   resumeExecutionWaitComments: (scope?: DeferredReceiptRecoveryOptions) => Promise<unknown>;
   resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<unknown>;
@@ -3578,7 +3581,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueActivityPublications: ActivityPublication[] = [];
       const issuePostCommitActions: IssuePostCommitAction[] = [];
 
-      return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
+      // A scheduled repair or assigned-work continuation this wake was
+      // deferred behind, checked again once the deferral commits.
+      let deferredBehindScheduledRunId: string | null = null;
+      const releaseDeferredBehindScheduledRun = async <T>(result: T): Promise<T> => {
+        if (deferredBehindScheduledRunId && dependencies.releaseScheduledRunAheadOfDeferredWake) {
+          await dependencies.releaseScheduledRunAheadOfDeferredWake(deferredBehindScheduledRunId).catch((err: unknown) =>
+            logger.warn({ err, runId: deferredBehindScheduledRunId, issueId },
+              "could not check the scheduled run a wake was deferred behind"));
+        }
+        return result;
+      };
+      return releaseDeferredBehindScheduledRun(await recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           if (executionWaitRequestId) {
@@ -5026,6 +5040,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               };
             }
             if (admission.kind === "deferred") {
+              if (activeExecutionRun.status === "scheduled_retry" &&
+                (isDispositionRepairWakeContext(activeExecutionRun.contextSnapshot) ||
+                  parseObject(activeExecutionRun.contextSnapshot).source === ASSIGNED_WORK_INVARIANT_SOURCE)) {
+                deferredBehindScheduledRunId = activeExecutionRun.id;
+              }
               return { kind: "deferred" as const, admitted: true };
             }
             // admission.kind === "proceed": no active run absorbed this wake,
@@ -5322,7 +5341,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           attachSetupRequest: () => attachQueuedSetupRequest(agent),
           dispatch: () => startNextQueuedRunForAgent(agent.id),
         },
-      ));
+      )));
     }
 
     if (durableRequest) throw new Error("chat_inbound_wakeup_binding_denied");

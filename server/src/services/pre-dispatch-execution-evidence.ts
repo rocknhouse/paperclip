@@ -95,7 +95,15 @@ export function executionStartedEventPredicate() {
       "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"]));
 }
 
-/** A legacy run the disposition-repair dispatch gate cancelled. That gate
+/** Error codes of the dispatch gates that cancel a legacy run after admission
+ * and before adapter bootstrap: the disposition-repair gate and the
+ * assigned-work continuation gate. */
+export const DISPATCH_SUPPRESSED_ERROR_CODES: readonly string[] = [
+  "legacy_disposition_repair_suppressed",
+  "assigned_work_continuation_suppressed",
+];
+
+/** A legacy run a dispatch gate (disposition repair, assigned-work continuation) cancelled. That gate
  * cancels after admission but before the adapter is invoked, so the run never
  * had a provider process to stop. The error code only selects the case; the
  * proof is the absence of every process, session and execution-start record.
@@ -104,7 +112,8 @@ export function executionStartedEventPredicate() {
 export async function legacyDispatchSuppressedRunNeverLaunched(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "runtimeMode" | "status" | "errorCode" | "processPid" | "processGroupId" | "processStartedAt" |
   "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "sessionIdAfter">): Promise<boolean> {
-  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || run.errorCode !== "legacy_disposition_repair_suppressed") return false;
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" ||
+    !DISPATCH_SUPPRESSED_ERROR_CODES.includes(run.errorCode ?? "")) return false;
   if (run.processPid || run.processGroupId || run.processStartedAt || run.nativeIssueId || run.nativeSessionId ||
     run.runnerInstanceId || run.sessionIdAfter) return false;
   const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -119,9 +128,18 @@ export async function legacyDispatchSuppressedRunNeverLaunched(db: Db, run: Pick
  * Without this the run read as an unexplained stop (`source: unknown`,
  * `expected: false`), which held it for reconciliation and blocked the task. */
 export function legacyDispositionRepairSuppressedResult(reason: string, at: Date): Record<string, unknown> {
+  return dispatchSuppressedResult(`Disposition repair suppressed: ${reason}`, at);
+}
+
+/** The same record for the assigned-work continuation gate. */
+export function assignedWorkContinuationSuppressedResult(reason: string, at: Date): Record<string, unknown> {
+  return dispatchSuppressedResult(`Assigned-work continuation suppressed: ${reason}`, at);
+}
+
+function dispatchSuppressedResult(reason: string, at: Date): Record<string, unknown> {
   return {
     cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
-      reason: `Disposition repair suppressed: ${reason}`.slice(0, 512), recordedAt: at.toISOString() },
+      reason: reason.slice(0, 512), recordedAt: at.toISOString() },
     executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: at.toISOString() },
   };
 }
