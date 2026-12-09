@@ -3084,6 +3084,13 @@ function buildExecutionStageWakeup(input: {
   return null;
 }
 
+class CommentReopenIssueMissingError extends Error {
+  constructor() {
+    super("Issue not found while reopening it with a comment");
+    this.name = "CommentReopenIssueMissingError";
+  }
+}
+
 class AutoApprovalIssueMissingError extends Error {
   constructor() {
     super("Issue not found during auto-approval transaction");
@@ -20529,57 +20536,77 @@ export function issueRoutes(
         });
         shouldResumeInProgressScheduledRetry = cancelledScheduledRetryRunId !== null;
       }
-      if (
+      // The move to `todo` commits in the same transaction as the comment
+      // (below), never one commit ahead of it. A recovery pass that reads the
+      // task in between would otherwise see a `todo` task whose last run
+      // succeeded, with no person's comment yet and no wake, and schedule a
+      // disposition repair the comment's own wake then waits behind (RNH-39,
+      // 2026-12-08). With both in one commit, the pass sees the comment and
+      // leaves the next turn to it (`person_follow_up`).
+      const moveToTodoWithComment =
         effectiveMoveToTodoRequested &&
         (isClosed ||
           (isBlocked && !hasUnresolvedFirstClassBlockers) ||
-          shouldResumeInProgressScheduledRetry)
-      ) {
+          shouldResumeInProgressScheduledRetry);
+      if (moveToTodoWithComment) {
         scheduledRetrySupersededByComment =
           shouldResumeInProgressScheduledRetry &&
           issue.status === "in_progress";
-        const reopenedIssue = await svc.update(id, { status: "todo" });
-        if (!reopenedIssue) {
-          res.status(404).json({ error: "Issue not found" });
-          return;
-        }
         reopened = isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers);
         reopenFromStatus = reopened ? issue.status : null;
-        currentIssue = reopenedIssue;
-
-        await logActivity(db, {
-          companyId: currentIssue.companyId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "issue.updated",
-          entityType: "issue",
-          entityId: currentIssue.id,
-          details: {
-            status: "todo",
-            ...(reopened
-              ? { reopened: true, reopenedFrom: reopenFromStatus }
-              : {}),
-            ...(scheduledRetrySupersededByComment
-              ? {
-                  scheduledRetrySupersededByComment: true,
-                  scheduledRetryRunId:
-                    scheduledRetryForHumanComment?.runId ?? null,
-                  ...(cancelledScheduledRetryRunId
-                    ? { cancelledScheduledRetryRunId }
-                    : {}),
-                }
-              : {}),
-            source: "comment",
-            ...(resumeRequested === true
-              ? { resumeIntent: true, followUpRequested: true }
-              : {}),
-            identifier: currentIssue.identifier,
-          },
-        });
       }
+      const moveToTodoInTransaction = async (
+        tx: Db,
+        publications: ActivityPublication[],
+        postCommitActions: IssuePostCommitAction[],
+      ) => {
+        const reopenedIssue = await svc.update(
+          id,
+          { status: "todo" },
+          tx,
+          publications,
+          postCommitActions,
+        );
+        // Throw so the transaction rolls back the comment with the move.
+        if (!reopenedIssue) throw new CommentReopenIssueMissingError();
+        await logActivity(
+          tx,
+          {
+            companyId: reopenedIssue.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.updated",
+            entityType: "issue",
+            entityId: reopenedIssue.id,
+            details: {
+              status: "todo",
+              ...(reopened
+                ? { reopened: true, reopenedFrom: reopenFromStatus }
+                : {}),
+              ...(scheduledRetrySupersededByComment
+                ? {
+                    scheduledRetrySupersededByComment: true,
+                    scheduledRetryRunId:
+                      scheduledRetryForHumanComment?.runId ?? null,
+                    ...(cancelledScheduledRetryRunId
+                      ? { cancelledScheduledRetryRunId }
+                      : {}),
+                  }
+                : {}),
+              source: "comment",
+              ...(resumeRequested === true
+                ? { resumeIntent: true, followUpRequested: true }
+                : {}),
+              identifier: reopenedIssue.identifier,
+            },
+          },
+          publications,
+        );
+        return reopenedIssue;
+      };
 
       if (interruptRequested) {
         if (req.actor.type !== "board") {
@@ -20629,6 +20656,7 @@ export function issueRoutes(
         currentIssue.executionPolicy ?? null,
       );
       const shouldAutoApproveReviewComment =
+        !moveToTodoWithComment &&
         currentIssue.status === "in_review" &&
         currentExecutionState?.status === "pending" &&
         actorMatchesExecutionParticipant(
@@ -20838,22 +20866,48 @@ export function issueRoutes(
             commentOptions,
             dbOrTx,
           );
-        const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
-          const saved = await add(tx as unknown as Db);
-          // The swarm request commits with its comment or not at all.
-          if (swarmRequested && actor.actorType === "user") {
-            await recordAntigravitySwarmRequest(tx as unknown as Db, {
-              companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: saved.id, userId: actor.actorId,
-            });
+        const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId &&
+          (moveToTodoWithComment || !["done", "cancelled", "backlog"].includes(currentIssue.status));
+        const moveActivityPublications: ActivityPublication[] = [];
+        const movePostCommitActions: IssuePostCommitAction[] = [];
+        let movedIssue = null as typeof currentIssue | null;
+        try {
+          comment = needsFastResponse || swarmRequested || moveToTodoWithComment ? await db.transaction(async tx => {
+            if (moveToTodoWithComment) {
+              movedIssue = await moveToTodoInTransaction(
+                tx as unknown as Db,
+                moveActivityPublications,
+                movePostCommitActions,
+              );
+            }
+            const saved = await add(tx as unknown as Db);
+            // The swarm request commits with its comment or not at all.
+            if (swarmRequested && actor.actorType === "user") {
+              await recordAntigravitySwarmRequest(tx as unknown as Db, {
+                companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: saved.id, userId: actor.actorId,
+              });
+            }
+            const issueForResponse = movedIssue ?? currentIssue;
+            if (needsFastResponse && actor.actorType === "user" && issueForResponse.assigneeAgentId && !["done", "cancelled", "backlog"].includes(issueForResponse.status)) {
+              await enqueueFastResponse(tx as unknown as Db, { companyId: issueForResponse.companyId, issueId: issueForResponse.id, agentId: issueForResponse.assigneeAgentId,
+                responsibleUserId: actor.actorId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt) });
+              fastResponseEnqueued = true;
+            }
+            return saved;
+          }) : await add();
+        } catch (err) {
+          if (err instanceof CommentReopenIssueMissingError) {
+            res.status(404).json({ error: "Issue not found" });
+            return;
           }
-          if (needsFastResponse && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
-            await enqueueFastResponse(tx as unknown as Db, { companyId: currentIssue.companyId, issueId: currentIssue.id, agentId: currentIssue.assigneeAgentId,
-              responsibleUserId: actor.actorId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt) });
-            fastResponseEnqueued = true;
-          }
-          return saved;
-        }) : await add();
+          throw err;
+        }
+        if (movedIssue) {
+          currentIssue = movedIssue;
+          for (const publication of moveActivityPublications)
+            publishActivity(publication);
+          await flushIssuePostCommitActions(movePostCommitActions);
+        }
       }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
