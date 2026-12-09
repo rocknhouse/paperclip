@@ -140,6 +140,41 @@ describe("scheduled run ahead of a deferred person wake", () => {
     expect(issue.status).not.toBe("blocked");
   });
 
+  // A wake can still wait behind a scheduled repair when the repair comes
+  // due: the early check above did not run (a restart between the deferral
+  // and the check, or the check failed), or another path deferred the wake.
+  // At its due time the repair is superseded because of that very wake (it is
+  // an active execution path), so dropping the repair must start the wake. In
+  // the 2026-12-09 e2e on e1a407c2d the wake still had no run 35 s after the
+  // drop; only the assigned-work sweep picks such a task up, after 5 minutes.
+  it.each([
+    { via: "the due-time sweep", promote: (h: Heartbeat, due: Date, _issueId: string) => h.promoteDueScheduledRetries(due) },
+    { via: "Retry now", promote: (h: Heartbeat, due: Date, issueId: string) => h.retryScheduledRetryNow({ issueId, now: due }) },
+  ])("starts a wake still deferred behind a repair dropped by $via", async ({ promote }) => {
+    const f = await fixture();
+    const scheduled = await scheduleRepair(f);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: "fixture-owner", body: "Use the CSV format." }).returning();
+    const context = { issueId: f.issueId, taskId: f.issueId, commentId: comment.id, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" };
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", payload: { issueId: f.issueId, commentId: comment.id, mutation: "comment", _paperclipWakeContext: context },
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "fixture-owner" }).returning();
+    const heartbeat = heartbeatService(db);
+    mockAdapterExecute.mockClear();
+    await promote(heartbeat, new Date(scheduled.scheduledRetryAt!.getTime() + 1), f.issueId);
+
+    expect((await f.runs()).find(r => r.id === scheduled.id)).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded" });
+    // Never admitted: the dropped repair holds nothing for reconciliation.
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, (await f.runs()).find(r => r.id === scheduled.id)!)).toBe(false);
+    const promoted = (await f.wakes()).find(w => w.id === wake.id)!;
+    expect(promoted.status).not.toBe("deferred_issue_execution");
+    expect(promoted.runId).toBeTruthy();
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const invoked = mockAdapterExecute.mock.calls.map(([call]) => call.runId);
+    expect(invoked[0]).toBe(promoted.runId);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(issue.status).not.toBe("blocked");
+  });
+
   it("keeps a continuation that a comment joined: it carries the comment", async () => {
     const f = await fixture();
     const scheduled = await scheduleContinuation(f);

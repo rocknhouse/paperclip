@@ -111,15 +111,28 @@ export const DISPATCH_SUPPRESSED_ERROR_CODES: readonly string[] = [
  * written (`process_identity_missing`). */
 export async function legacyDispatchSuppressedRunNeverLaunched(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "runtimeMode" | "status" | "errorCode" | "processPid" | "processGroupId" | "processStartedAt" |
-  "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "sessionIdAfter">): Promise<boolean> {
+  "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "sessionIdAfter" | "resultJson">): Promise<boolean> {
   if (run.runtimeMode !== "legacy" || run.status !== "cancelled" ||
-    !DISPATCH_SUPPRESSED_ERROR_CODES.includes(run.errorCode ?? "")) return false;
+    !(DISPATCH_SUPPRESSED_ERROR_CODES.includes(run.errorCode ?? "") ||
+      run.resultJson?.[SCHEDULED_RETRY_SUPPRESSED_KEY] === true)) return false;
   if (run.processPid || run.processGroupId || run.processStartedAt || run.nativeIssueId || run.nativeSessionId ||
     run.runnerInstanceId || run.sessionIdAfter) return false;
   const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(),
   )).limit(1);
   return !started;
+}
+
+/** Marks a scheduled retry the promotion gate dropped at its due time. */
+export const SCHEDULED_RETRY_SUPPRESSED_KEY = "scheduledRetrySuppressed";
+
+/** The result the scheduled-retry gate records when it drops a retry at its
+ * due time. The run never left `scheduled_retry`, so it was never admitted or
+ * launched. Without this the dropped run read as an unexplained legacy stop,
+ * and the reconciliation hold kept a wake deferred behind it from starting
+ * (the release drain stops at that hold). */
+export function scheduledRetrySuppressedResult(reason: string, at: Date): Record<string, unknown> {
+  return { ...dispatchSuppressedResult(reason, at), [SCHEDULED_RETRY_SUPPRESSED_KEY]: true };
 }
 
 /** The result the disposition-repair dispatch gate records when it cancels a
