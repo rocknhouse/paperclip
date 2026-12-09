@@ -368,6 +368,26 @@ async function waitForWakeup(assertion: () => void) {
   await vi.waitFor(assertion);
 }
 
+/**
+ * The move to `todo` and the comment commit together: a recovery pass must
+ * never read the moved task without the comment (RNH-39, 2026-12-08).
+ */
+function expectMovedToTodoWithComment(issueId: string) {
+  expect(mockIssueService.update).toHaveBeenCalledWith(
+    issueId,
+    { status: "todo" },
+    mockTx,
+    expect.any(Array),
+    expect.any(Array),
+  );
+  const moveOrder = mockIssueService.update.mock.invocationCallOrder[
+    mockIssueService.update.mock.calls.findIndex(call => call[2] === mockTx)
+  ]!;
+  const commentCall = mockIssueService.addComment.mock.calls.findIndex(call => call[4] === mockTx);
+  expect(commentCall).toBeGreaterThanOrEqual(0);
+  expect(mockIssueService.addComment.mock.invocationCallOrder[commentCall]).toBeGreaterThan(moveOrder);
+}
+
 function createAgentReviewPolicy(reviewerAgentId: string) {
   return normalizePolicy({
     stages: [
@@ -984,10 +1004,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "hello" });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
     await waitForWakeup(() =>
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
         "22222222-2222-4222-8222-222222222222",
@@ -999,6 +1016,29 @@ describe("issue comment reopen routes", () => {
         }),
       ),
     );
+  });
+
+  it("writes no comment when the task disappears while a POST comment reopens it", async () => {
+    const issue = makeIssue("done");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockResolvedValue(null);
+
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "hello" });
+
+    expect(res.status).toBe(404);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      { status: "todo" },
+      mockTx,
+      expect.any(Array),
+      expect.any(Array),
+    );
+    // The move runs first in the comment's transaction; its failure rolls
+    // the transaction back before any comment is written.
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
   it("allows default-open non-assignee POST comments on closed issues without reopening", async () => {
@@ -1344,10 +1384,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "please continue" });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
     await waitForWakeup(() =>
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
         "22222222-2222-4222-8222-222222222222",
@@ -1481,10 +1518,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "I added the missing detail; please continue." });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "retry-run-1",
       "Cancelled because a comment superseded the scheduled retry",
@@ -1495,8 +1529,9 @@ describe("issue comment reopen routes", () => {
         eventPayload: { issueId: expect.any(String) },
       }),
     );
+    // Logged in the transaction that moves the task and writes the comment.
     expect(mockLogActivity).toHaveBeenCalledWith(
-      expect.anything(),
+      mockTx,
       expect.objectContaining({
         action: "issue.updated",
         details: expect.objectContaining({
@@ -1506,6 +1541,7 @@ describe("issue comment reopen routes", () => {
           cancelledScheduledRetryRunId: "retry-run-1",
         }),
       }),
+      expect.any(Array),
     );
     await waitForWakeup(() =>
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
@@ -2184,10 +2220,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "Real human follow-up — please reopen" });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
   });
 
   it("does not implicitly reopen done issues via the PATCH comment path when actor runId matches the issue's checkout run", async () => {
@@ -2679,10 +2712,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "please validate the follow-up", resume: true });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -2743,10 +2773,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "restart someone else's work", resume: true });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
     expect(mockIssueService.addComment).toHaveBeenCalled();
     expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
       "22222222-2222-4222-8222-222222222222",
@@ -3078,10 +3105,7 @@ describe("issue comment reopen routes", () => {
       .send({ body: "please resume", resume: true });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
+    expectMovedToTodoWithComment("11111111-1111-4111-8111-111111111111");
     expect(mockIssueService.addComment).toHaveBeenCalled();
     expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
       "22222222-2222-4222-8222-222222222222",

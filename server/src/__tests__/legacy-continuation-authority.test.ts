@@ -12,6 +12,7 @@ import { legacyDispositionRepairSuppressedResult } from "../services/pre-dispatc
 import { cancellationResultJson } from "../services/run-cancellation.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { PERSON_FOLLOW_UP_GRACE_MS } from "../services/recovery/person-follow-up.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 
 describe("legacy continuation persisted authority", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -431,6 +432,25 @@ describe("legacy continuation persisted authority", () => {
       resolvedAt: at, payload: { version: 1, prompt: "Continue?" } });
     expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe(skipped ? "skipped" : "queued");
     expect(await f.runs()).toHaveLength(skipped ? 1 : 2);
+  });
+  // Follow-up to RNH-118: the accept moves the task to todo in the same
+  // commit that records the person's resolution, so a recovery pass that runs
+  // before the accept's own wake is recorded already sees who owns the turn.
+  it("leaves the next turn to an accepted card even before the accept's wake is recorded", async () => {
+    const f = await fixture();
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 5_000) }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee_on_accept",
+      createdByAgentId: f.agentId, sourceRunId: f.runId,
+      payload: { version: 1, prompt: "Continue?" } }).returning();
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const accepted = await issueThreadInteractionService(db).acceptInteraction(issueRow, card.id, {},
+      { userId: "fixture-owner" });
+    expect(accepted.continuationIssue).toMatchObject({ status: "todo", assigneeAgentId: f.agentId });
+    // No wake was enqueued (the route does that after this commit).
+    expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
+    expect(await f.runs()).toHaveLength(1);
   });
   it("suppresses a queued repair at dispatch once a person acts on the task", async () => {
     const f = await fixture();
