@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/shared";
 import { useQuery } from "@tanstack/react-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
+import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { IssueWorkspaceCard } from "./IssueWorkspaceCard";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
@@ -181,6 +182,15 @@ export interface RoutineRunDialogSubmitData {
   executionWorkspaceId?: string | null;
   executionWorkspacePreference?: string | null;
   executionWorkspaceSettings?: IssueExecutionWorkspaceSettings | null;
+  /** Task to create the run's task under. Left out: the server's default. */
+  parentIssueId?: string | null;
+}
+
+/** A task the run's task can be created under. */
+export interface RoutineRunParentIssue {
+  id: string;
+  identifier?: string | null;
+  title: string;
 }
 
 export function RoutineRunVariablesDialog({
@@ -196,6 +206,7 @@ export function RoutineRunVariablesDialog({
   variables,
   isPending,
   onSubmit,
+  defaultParentIssue,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -209,8 +220,27 @@ export function RoutineRunVariablesDialog({
   variables: RoutineVariable[];
   isPending: boolean;
   onSubmit: (data: RoutineRunDialogSubmitData) => void;
+  /** Preselects the parent task, for a run started from a task. */
+  defaultParentIssue?: RoutineRunParentIssue | null;
 }) {
   const [values, setValues] = useState<Record<string, unknown>>({});
+  const [parentIssueId, setParentIssueId] = useState(defaultParentIssue?.id ?? "");
+  const { data: recentIssues } = useQuery({
+    queryKey: companyId ? queryKeys.issues.mentionPool(companyId) : ["issues", "routine-run-parent", "none"],
+    queryFn: () => issuesApi.list(companyId!, { limit: 100, sortField: "updated", sortDir: "desc" }),
+    enabled: Boolean(companyId) && open,
+  });
+  const parentOptions = useMemo<InlineEntityOption[]>(() => {
+    const candidates: RoutineRunParentIssue[] = [
+      ...(defaultParentIssue ? [defaultParentIssue] : []),
+      ...(recentIssues ?? []).filter((issue) => !issue.conversationAgentId && issue.id !== defaultParentIssue?.id),
+    ];
+    return candidates.map((issue) => ({
+      id: issue.id,
+      label: issue.identifier ? `${issue.identifier} ${issue.title}` : issue.title,
+      searchText: `${issue.identifier ?? ""} ${issue.title}`,
+    }));
+  }, [defaultParentIssue, recentIssues]);
   const [selection, setSelection] = useState(() => buildInitialRunSelection({
     defaultAssigneeAgentId,
     defaultProjectId,
@@ -271,7 +301,8 @@ export function RoutineRunVariablesDialog({
     ));
     setWorkspaceConfigValid(true);
     setWorkspaceBranchName(defaultExecutionWorkspace?.branchName ?? null);
-  }, [defaultAssigneeAgentId, defaultExecutionWorkspace, defaultProjectId, open, projects, variables]);
+    setParentIssueId(defaultParentIssue?.id ?? "");
+  }, [defaultAssigneeAgentId, defaultExecutionWorkspace, defaultParentIssue?.id, defaultProjectId, open, projects, variables]);
 
   const workspaceBranchAutoValue = workspaceSelectionEnabled
     ? workspaceBranchName
@@ -453,6 +484,25 @@ export function RoutineRunVariablesDialog({
             </div>
           </div>
 
+          <div className="space-y-1.5">
+            <Label className="text-xs">Create under task</Label>
+            <InlineEntitySelector
+              value={parentIssueId}
+              options={parentOptions}
+              placeholder="Task"
+              noneLabel="No parent task"
+              searchPlaceholder="Search tasks..."
+              emptyMessage="No tasks found."
+              disablePortal
+              openOnFocus={false}
+              triggerTestId="routine-run-parent-issue"
+              onChange={(id) => setParentIssueId(id)}
+              renderTriggerValue={(option) =>
+                option ? <span className="truncate">{option.label}</span> : <span className="text-muted-foreground">No parent task</span>
+              }
+            />
+          </div>
+
           {variables.map((variable) => (
             <div key={variable.name} className="space-y-1.5">
               <Label className="text-xs">
@@ -577,6 +627,7 @@ export function RoutineRunVariablesDialog({
                 variables: nextVariables,
                 assigneeAgentId: selection.assigneeAgentId,
                 projectId: selection.projectId || null,
+                ...(parentIssueId ? { parentIssueId } : {}),
                 ...(workspaceSelectionEnabled
                   ? {
                     executionWorkspaceId: workspaceConfig.executionWorkspaceId,

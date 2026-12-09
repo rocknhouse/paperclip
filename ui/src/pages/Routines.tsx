@@ -406,6 +406,7 @@ export function Routines() {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
       ...(data?.assigneeAgentId !== undefined ? { assigneeAgentId: data.assigneeAgentId } : {}),
       ...(data?.projectId !== undefined ? { projectId: data.projectId } : {}),
+      ...(data?.parentIssueId ? { parentIssueId: data.parentIssueId } : {}),
       ...(data?.executionWorkspaceId !== undefined ? { executionWorkspaceId: data.executionWorkspaceId } : {}),
       ...(data?.executionWorkspacePreference !== undefined
         ? { executionWorkspacePreference: data.executionWorkspacePreference }

@@ -1145,6 +1145,17 @@ export function routineService(
     if (parentIssue.companyId !== companyId) throw unprocessable("Parent issue must belong to same company");
   }
 
+  /** A run's parent must exist in the routine's company and must not be a conversation. */
+  async function assertRunParentIssue(companyId: string, issueId: string) {
+    const parentIssue = await db
+      .select({ id: issues.id, companyId: issues.companyId, conversationAgentId: issues.conversationAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    if (!parentIssue || parentIssue.companyId !== companyId) throw notFound("Parent issue not found");
+    if (parentIssue.conversationAgentId) throw unprocessable("A conversation cannot be the parent of a routine run's task");
+  }
+
   async function assertRoutineFolder(companyId: string, folderId: string | null | undefined) {
     if (!folderId) return;
     const folder = await db
@@ -1790,6 +1801,8 @@ export function routineService(
     projectId?: string | null;
     projectWorkspaceId?: string | null;
     assigneeAgentId?: string | null;
+    /** Per-run parent (origin) task; overrides the routine's configured parent. */
+    runParentIssueId?: string | null;
     idempotencyKey?: string | null;
     rejectIdempotencyReplay?: boolean;
     replayAgentApiReceiptsFor?: string | null;
@@ -2015,10 +2028,14 @@ export function routineService(
             projectId,
             projectWorkspaceId,
             goalId: input.routine.goalId,
-            parentId: input.routine.parentIssueId,
-            // A routine's parent is configured, not chosen per run. Human-configured
-            // routines keep any depth; agent-authored ones follow the agent limit.
-            parentDepthPolicy: input.routine.createdByAgentId ? "flatten" : "allow_nested",
+            parentId: input.runParentIssueId ?? input.routine.parentIssueId,
+            // A run may name its own parent (the task it was started for); an
+            // agent's choice follows the agent depth limit, a board user's does
+            // not. Otherwise the routine's configured parent applies: human-
+            // configured routines keep any depth, agent-authored ones follow the limit.
+            parentDepthPolicy: input.runParentIssueId
+              ? (input.actor?.agentId ? "flatten" : "allow_nested")
+              : (input.routine.createdByAgentId ? "flatten" : "allow_nested"),
             title,
             description,
             status: "todo",
@@ -3247,6 +3264,7 @@ export function routineService(
       if (trigger && !trigger.enabled) throw conflict("Routine trigger is not active");
       const createdByRunId = actor?.agentId && actor.runId
         ? await validateCreationRun(db, routine.companyId, actor.agentId, actor.runId) : null;
+      if (input.parentIssueId) await assertRunParentIssue(routine.companyId, input.parentIssueId);
       return dispatchRoutineRun({
         routine,
         trigger,
@@ -3257,6 +3275,7 @@ export function routineService(
         projectId: input.projectId ?? null,
         projectWorkspaceId: input.projectWorkspaceId ?? null,
         assigneeAgentId: input.assigneeAgentId ?? null,
+        runParentIssueId: input.parentIssueId ?? null,
         idempotencyKey: input.idempotencyKey,
         replayAgentApiReceiptsFor: input.source === "manual" ? actor?.agentId ?? null : null,
         executionWorkspaceId: input.executionWorkspaceId ?? null,

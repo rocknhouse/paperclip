@@ -7,7 +7,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { issueService } from "../services/issues.ts";
-import { planIssueParentChange, resolveNewTaskParent } from "../services/issue-hierarchy.ts";
+import { loadSubtreeHeight, planIssueParentChange, resolveNewTaskParent } from "../services/issue-hierarchy.ts";
+import { setAgentTaskMaxDepthForTests } from "../services/agent-task-depth.ts";
 import { resolveIssueCreationSource } from "../services/issue-creation-source.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -467,6 +468,70 @@ describeEmbeddedPostgres("agent task hierarchy depth", () => {
 
       const updated = await issueService(db).update(movingId, { parentId: childId, parentDepthPolicy: "allow_nested" });
       expect(updated?.parentId).toBe(childId);
+      expect(updated?.parentAdjusted).toBeUndefined();
+    });
+  });
+
+  describe("with a raised agent depth limit", () => {
+    beforeAll(() => setAgentTaskMaxDepthForTests(4));
+    afterAll(() => setAgentTaskMaxDepthForTests(null));
+
+    async function seedChain(companyId: string, length: number) {
+      const ids: string[] = [];
+      for (let depth = 1; depth <= length; depth += 1) {
+        ids.push(await seedIssue(companyId, {
+          identifier: `L${depth}-${randomUUID().slice(0, 6)}`,
+          parentId: ids[depth - 2] ?? null,
+        }));
+      }
+      return ids;
+    }
+
+    it("nests an agent's task under the requested parent up to the limit", async () => {
+      const { companyId } = await seedCompany();
+      const [, , depth3] = await seedChain(companyId, 3);
+
+      const created = await issueService(db).create(companyId, { title: "Depth four", parentId: depth3 });
+
+      expect(created.parentId).toBe(depth3);
+      expect(created.parentAdjusted).toBeUndefined();
+    });
+
+    it("places a task past the limit under the deepest ancestor that fits", async () => {
+      const { companyId } = await seedCompany();
+      const [, , depth3, depth4] = await seedChain(companyId, 4);
+
+      const placement = await resolveNewTaskParent(db, companyId, depth4, "flatten");
+
+      expect(placement.effectiveParentId).toBe(depth3);
+      expect(placement.adjustment).toMatchObject({ reason: "max_agent_depth", applied: true, requestedParent: { id: depth4 } });
+    });
+
+    it("measures subtree height", async () => {
+      const { companyId } = await seedCompany();
+      const [root, depth2] = await seedChain(companyId, 3);
+      const leaf = await seedIssue(companyId);
+
+      expect(await loadSubtreeHeight(db, companyId, root)).toBe(2);
+      expect(await loadSubtreeHeight(db, companyId, depth2)).toBe(1);
+      expect(await loadSubtreeHeight(db, companyId, leaf)).toBe(0);
+    });
+
+    it("moves a task with children when the subtree fits, and skips it when it does not", async () => {
+      const { companyId } = await seedCompany();
+      const [, depth2, depth3] = await seedChain(companyId, 3);
+      const movingId = await seedIssue(companyId);
+      await seedIssue(companyId, { parentId: movingId });
+
+      const fits = await planIssueParentChange(db, { id: movingId, companyId, parentId: null }, depth2, "flatten");
+      expect(fits).toEqual({ parentId: depth2, adjustment: null });
+
+      const tooDeep = await planIssueParentChange(db, { id: movingId, companyId, parentId: null }, depth3, "flatten");
+      expect(tooDeep.parentId).toBeUndefined();
+      expect(tooDeep.adjustment).toMatchObject({ reason: "has_children", applied: false });
+
+      const updated = await issueService(db).update(movingId, { parentId: depth2 });
+      expect(updated?.parentId).toBe(depth2);
       expect(updated?.parentAdjusted).toBeUndefined();
     });
   });

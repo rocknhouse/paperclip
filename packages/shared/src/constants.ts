@@ -239,6 +239,7 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  * task is parented at this depth instead, as a sibling of the requester. Board
  * users are not limited, and existing deeper trees stay valid.
  */
+/** Default agent task depth (root + one level of children). An instance may raise it with PAPERCLIP_AGENT_TASK_MAX_DEPTH; see server/src/services/agent-task-depth.ts. */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
 
 export const SUMMARY_SLOT_SCOPE_KINDS = [

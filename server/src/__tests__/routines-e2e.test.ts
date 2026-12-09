@@ -898,6 +898,82 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     expect(issue?.description).toBe("Review paperclip for high bugs");
   });
 
+  it("creates a manual run's task under the parent task it names, at any depth for the board", async () => {
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const app = await createApp({ type: "board", userId, source: "session", isInstanceAdmin: false, companyIds: [companyId] });
+    const created = await request(app).post(`/api/companies/${companyId}/routines`)
+      .send({ projectId, title: "PR review", assigneeAgentId: agentId });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const rootId = randomUUID(), childId = randomUUID(), grandchildId = randomUUID();
+    await db.insert(issues).values([
+      { id: rootId, companyId, title: "Root", status: "todo", priority: "medium" },
+      { id: childId, companyId, parentId: rootId, title: "Child", status: "todo", priority: "medium" },
+      { id: grandchildId, companyId, parentId: childId, title: "Grandchild", status: "todo", priority: "medium" },
+    ]);
+
+    const run = await postRoutineRun(app, created.body.id, { source: "manual", parentIssueId: grandchildId });
+
+    expect(run.status, JSON.stringify(run.body)).toBe(202);
+    const [task] = await db.select().from(issues).where(eq(issues.id, run.body.linkedIssueId));
+    expect(task?.parentId).toBe(grandchildId);
+    expect(task?.originIssueId).toBe(grandchildId);
+    expect(task?.originKind).toBe("routine_execution");
+  });
+
+  it("rejects a run parent from another company or a conversation, and null keeps the routine's own parent", async () => {
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const other = await seedFixture();
+    const app = await createApp({ type: "board", userId, source: "session", isInstanceAdmin: false, companyIds: [companyId] });
+    const created = await request(app).post(`/api/companies/${companyId}/routines`)
+      .send({ projectId, title: "Deploy", assigneeAgentId: agentId });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const foreignId = randomUUID(), conversationId = randomUUID();
+    await db.insert(issues).values([
+      { id: foreignId, companyId: other.companyId, title: "Elsewhere", status: "todo", priority: "medium" },
+      {
+        id: conversationId, companyId, title: "Chat", status: "todo", priority: "medium",
+        conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", assigneeAgentId: agentId,
+      },
+    ]);
+
+    const foreign = await postRoutineRun(app, created.body.id, { source: "manual", parentIssueId: foreignId });
+    expect(foreign.status, JSON.stringify(foreign.body)).toBe(422);
+    const conversation = await postRoutineRun(app, created.body.id, { source: "manual", parentIssueId: conversationId });
+    expect(conversation.status, JSON.stringify(conversation.body)).toBe(422);
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, created.body.id))).toHaveLength(0);
+
+    const plain = await postRoutineRun(app, created.body.id, { source: "manual", parentIssueId: null });
+    expect(plain.status, JSON.stringify(plain.body)).toBe(202);
+    const [task] = await db.select().from(issues).where(eq(issues.id, plain.body.linkedIssueId));
+    expect(task?.parentId).toBeNull();
+  });
+
+  it("puts a routine run an agent starts under the task the agent is working on", async () => {
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
+    const create = (title: string) => request(board).post(`/api/companies/${companyId}/routines`)
+      .send({ projectId, assigneeAgentId: agentId, title });
+    const upstream = await create("Author task"), review = await create("PR review");
+    expect(upstream.status).toBe(201); expect(review.status).toBe(201);
+    const source = await request(board).post(`/api/routines/${upstream.body.id}/run`).send({});
+    expect(source.status, JSON.stringify(source.body)).toBe(202);
+    const [authorTask] = await db.select().from(issues).where(eq(issues.id, source.body.linkedIssueId));
+    const [caller] = await db.update(heartbeatRuns).set({ status: "running" })
+      .where(eq(heartbeatRuns.id, authorTask!.executionRunId!)).returning();
+    const { app } = await createAuthenticatedApp();
+    const token = createLocalAgentJwt(agentId, companyId, "codex_local", caller!.id)!;
+
+    const nested = await request(app).post(`/api/routines/${review.body.id}/run`)
+      .set("Authorization", `Bearer ${token}`).send({ source: "manual" });
+    expect(nested.status, JSON.stringify(nested.body)).toBe(202);
+    const [reviewTask] = await db.select().from(issues).where(eq(issues.id, nested.body.linkedIssueId));
+    expect(reviewTask?.parentId).toBe(authorTask!.id);
+    expect(reviewTask?.originIssueId).toBe(authorTask!.id);
+    const [activity] = await db.select().from(activityLog).where(eq(activityLog.entityId, nested.body.id));
+    expect(activity?.details).toMatchObject({ parentIssueId: authorTask!.id });
+  });
+
   it("defaults activity gates and rejects invalid activity gate values", async () => {
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const app = await createApp({

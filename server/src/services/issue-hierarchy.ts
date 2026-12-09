@@ -1,11 +1,14 @@
 import { and, eq, sql } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
-import { MAX_AGENT_TASK_HIERARCHY_DEPTH, type IssueParentAdjustment } from "@paperclipai/shared";
+import type { IssueParentAdjustment } from "@paperclipai/shared";
+import { agentTaskMaxDepth } from "./agent-task-depth.js";
 
 /**
  * `flatten` (the default) applies the agent hierarchy limit: a new parent edge
- * may not make the task deeper than MAX_AGENT_TASK_HIERARCHY_DEPTH. Board users
- * pass `allow_nested` and may build trees of any depth.
+ * may not make the task deeper than the agent task depth limit
+ * (`agentTaskMaxDepth()`: MAX_AGENT_TASK_HIERARCHY_DEPTH unless the instance sets
+ * PAPERCLIP_AGENT_TASK_MAX_DEPTH). Board users pass `allow_nested` and may build
+ * trees of any depth.
  */
 export type IssueParentDepthPolicy = "flatten" | "allow_nested";
 
@@ -37,13 +40,17 @@ function lowTrustBoundaryRootIssueId(executionPolicy: unknown): string | null {
  * at the allowed depth, which makes the task a sibling of the requester. Never
  * throws for depth.
  */
-export function placeTaskParent(chain: ParentChainRow[], policy: IssueParentDepthPolicy): ParentPlacement {
+export function placeTaskParent(
+  chain: ParentChainRow[],
+  policy: IssueParentDepthPolicy,
+  maxDepth: number = agentTaskMaxDepth(),
+): ParentPlacement {
   const requested = chain[0];
   if (!requested || policy === "allow_nested") {
     return { effectiveParentId: requested?.id ?? null, adjustment: null };
   }
   // A parent at depth d (root = 1) gives the new task depth d + 1.
-  const maxParentDepth = MAX_AGENT_TASK_HIERARCHY_DEPTH - 1;
+  const maxParentDepth = maxDepth - 1;
   if (chain.length <= maxParentDepth) return { effectiveParentId: requested.id, adjustment: null };
   const targetIndex = chain.length - maxParentDepth;
   // Low-trust boundaries are subtrees. Never move a task above the root of a
@@ -153,23 +160,31 @@ export async function resolveNewTaskParent(
 
 /**
  * Plans a parent change for an existing issue from the requested parent's
- * chain. Under `flatten`, a move into a child is placed beside it, and a move
- * of an issue that has its own children is skipped (`parentId: undefined`),
- * since either would create grandchildren. Never throws for depth.
+ * chain. `subtreeHeight` is how many levels of descendants the moved issue has
+ * (0: no children). Under `flatten`, a move that keeps the whole subtree within
+ * the depth limit is applied as requested. Otherwise a childless issue is
+ * placed beside the requested parent, and an issue with children is not moved
+ * (`parentId: undefined`). Never throws for depth.
  */
 export function planParentChange(
   existing: { parentId: string | null },
   chain: ParentChainRow[],
   requestedParentId: string,
-  hasChildren: boolean,
+  subtreeHeight: number,
   currentParent: { id: string; identifier: string | null } | null,
   policy: IssueParentDepthPolicy,
+  maxDepth: number = agentTaskMaxDepth(),
 ): { parentId: string | null | undefined; adjustment: IssueParentAdjustment | null } {
   const requested = chain[0];
   if (policy === "allow_nested" || requestedParentId === existing.parentId || !requested) {
     return { parentId: requestedParentId, adjustment: null };
   }
-  if (hasChildren) {
+  // The requested parent sits at depth chain.length; the moved issue lands one
+  // below it and its deepest descendant `subtreeHeight` levels further down.
+  if (chain.length + 1 + subtreeHeight <= maxDepth) {
+    return { parentId: requestedParentId, adjustment: null };
+  }
+  if (subtreeHeight > 0) {
     return {
       parentId: undefined,
       adjustment: {
@@ -180,7 +195,7 @@ export function planParentChange(
       },
     };
   }
-  const placement = placeTaskParent(chain, "flatten");
+  const placement = placeTaskParent(chain, "flatten", maxDepth);
   return { parentId: placement.effectiveParentId, adjustment: placement.adjustment };
 }
 
@@ -195,16 +210,39 @@ export async function planIssueParentChange(
     return { parentId: requestedParentId as string | null | undefined, adjustment: null as IssueParentAdjustment | null };
   }
   const chain = await loadParentChain(db, existing.companyId, requestedParentId);
-  const [child] = await db
-    .select({ id: issues.id })
-    .from(issues)
-    .where(and(eq(issues.companyId, existing.companyId), eq(issues.parentId, existing.id)))
-    .limit(1);
-  const [currentParent] = existing.parentId && child ? await db
+  const subtreeHeight = await loadSubtreeHeight(db, existing.companyId, existing.id);
+  const [currentParent] = existing.parentId && subtreeHeight > 0 ? await db
     .select({ id: issues.id, identifier: issues.identifier })
     .from(issues)
     .where(and(eq(issues.companyId, existing.companyId), eq(issues.id, existing.parentId))) : [];
-  return planParentChange(existing, chain, requestedParentId, Boolean(child), currentParent ?? null, policy);
+  return planParentChange(existing, chain, requestedParentId, subtreeHeight, currentParent ?? null, policy);
+}
+
+/**
+ * How many levels of descendants an issue has (0: no children), in one
+ * recursive query. Stops on a cycle.
+ */
+export async function loadSubtreeHeight(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  issueId: string,
+): Promise<number> {
+  const result = await db.execute(sql`
+    WITH RECURSIVE subtree AS (
+      SELECT ${issues.id} AS id, 0 AS height, ARRAY[${issues.id}] AS path
+      FROM ${issues}
+      WHERE ${issues.companyId} = ${companyId} AND ${issues.id} = ${issueId}
+      UNION ALL
+      SELECT child.id, subtree.height + 1, subtree.path || child.id
+      FROM ${issues} AS child
+      JOIN subtree ON child.parent_id = subtree.id
+      WHERE child.company_id = ${companyId}
+        AND NOT child.id = ANY(subtree.path)
+    )
+    SELECT COALESCE(MAX(height), 0) AS height FROM subtree
+  `);
+  const rows = (Array.isArray(result) ? result : (result as { rows?: unknown[] }).rows ?? []) as Array<{ height: number | string }>;
+  return Number(rows[0]?.height ?? 0);
 }
 
 /** Adds `parentAdjusted` to a create/update result only when the parent was adjusted. */
