@@ -138,7 +138,8 @@ export interface HeartbeatRetryDependencies {
     run: HeartbeatRun | null;
   }>;
   setWakeupStatus: (wakeupRequestId: string | null | undefined, status: string, patch?: Partial<typeof agentWakeupRequests.$inferInsert>) => Promise<void>;
-  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">,
+    options?: { suppressImmediateRecovery?: boolean }) => Promise<unknown>;
   finalizeAgentStatus: (
     agentId: string,
     outcome: "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out",
@@ -1979,7 +1980,22 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       cutoff,
     });
     applyRunDispatchPostCommitEffects(result.postCommitEffects);
+    for (const run of result.suppressedRuns) await releaseSuppressedRetry(run);
     return { promoted: result.promoted, runIds: result.runIds };
+  }
+
+  /**
+   * The gate dropped a scheduled retry at its due time. Dropping it clears the
+   * task's execution lock but starts nothing, so a wake deferred behind the
+   * retry stayed deferred. A disposition repair is dropped exactly because
+   * such a wake exists (it counts as an active execution path). Release the
+   * task the way a dispatch-gate cancellation does: the deferred wake starts,
+   * and no immediate stranded-work recovery runs for the dropped retry.
+   */
+  async function releaseSuppressedRetry(run: { runId: string; companyId: string }) {
+    await releaseIssueExecutionAndPromote({ id: run.runId, companyId: run.companyId }, { suppressImmediateRecovery: true })
+      .catch((err: unknown) => logger.warn({ err, runId: run.runId },
+        "could not release the task of a scheduled retry dropped at its due time"));
   }
 
   async function getIssueRetryRun(
@@ -2194,6 +2210,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
     if (promotion.outcome === "gate_suppressed") {
+      await releaseSuppressedRetry({ runId: updated.id, companyId: updated.companyId });
       return {
         outcome: "gate_suppressed" as const,
         message: promotion.reason,

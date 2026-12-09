@@ -1,4 +1,4 @@
-import type { RunDispatchWriter, ScheduledRetryReader } from "./ports.js";
+import type { DueRetryRun, RunDispatchWriter, ScheduledRetryReader } from "./ports.js";
 import type { PostCommitEffect, PromoteScheduledRetryOutcome } from "./types.js";
 
 export function createEvaluateScheduledRetryGate(deps: { reader: ScheduledRetryReader }) {
@@ -36,15 +36,19 @@ export function createPromoteDueScheduledRetries(deps: {
     ).slice(0, MAX_DUE_RETRIES_PER_SWEEP);
     const runIds: string[] = [];
     const postCommitEffects: PostCommitEffect[] = [];
+    // Retries the gate dropped: the caller releases their task, so a wake
+    // deferred behind one starts now instead of waiting for a sweep.
+    const suppressedRuns: DueRetryRun[] = [];
 
     for (const dueRun of dueRuns) {
       const result = await deps.promoteScheduledRetry({ ...dueRun, now });
+      if (result.outcome === "gate_suppressed") suppressedRuns.push(dueRun);
       if (result.outcome !== "promoted") continue;
       runIds.push(dueRun.runId);
       postCommitEffects.push(...result.postCommitEffects);
     }
 
-    return { promoted: runIds.length, runIds, postCommitEffects };
+    return { promoted: runIds.length, runIds, postCommitEffects, suppressedRuns };
   };
 }
 

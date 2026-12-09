@@ -3,7 +3,7 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
-import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
+import { isAgentDirectoryPreparationWait, SCHEDULED_RETRY_SUPPRESSED_KEY, scheduledRetrySuppressedResult } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
@@ -858,9 +858,13 @@ export function createPostgresRunDispatchAdapter(
         finishedAt: input.now,
         error: input.reason,
         errorCode: input.errorCode,
-        ...(pauseSuppression ? {
-          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(pauseSuppression)}::jsonb`,
-        } : {}),
+        // Never admitted: record an expected control-plane stop with no
+        // provider work, so the run holds nothing for reconciliation and a
+        // wake deferred behind it can start when its task is released. A
+        // record the waiting retry already carries keeps its value.
+        resultJson: sql`${JSON.stringify(scheduledRetrySuppressedResult(input.reason, input.now))}::jsonb
+          || coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ [SCHEDULED_RETRY_SUPPRESSED_KEY]: true, ...(pauseSuppression ?? {}) })}::jsonb`,
         updatedAt: input.now,
       })
       .where(
