@@ -2,6 +2,7 @@ import { validateManagedCloudBootstrapPrerequisites, validateManagedCloudPrerequ
 import { readConfigFile, resolveDeploymentMode } from "./config-file.js";
 import { isCloudManagedInstance } from "./services/cloud-instance.js";
 import { StartupRefusalError } from "./startup-refusals.js";
+import { AGENT_TASK_MAX_DEPTH_ENV, parseAgentTaskMaxDepth } from "./services/agent-task-depth.js";
 import type { PaperclipConfig } from "@paperclipai/shared";
 import { parseChatWebhookPublicBaseUrl } from "./chat-webhook-public-url.js";
 import { execFileSync } from "node:child_process";
@@ -370,6 +371,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   if (resolvedBind.errors.length > 0) {
     throw new Error(resolvedBind.errors[0]);
   }
+
+  // Refuse to start on a malformed agent task depth limit instead of failing on the first task create.
+  parseAgentTaskMaxDepth(process.env[AGENT_TASK_MAX_DEPTH_ENV]);
 
   return {
     deploymentMode,

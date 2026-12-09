@@ -63,6 +63,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { RunRoutineForTaskDialog } from "@/components/RunRoutineForTaskDialog";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
   Link,
@@ -3360,6 +3361,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { pushToast } = useToastActions();
   const { isMobile } = useSidebar();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [runRoutineOpen, setRunRoutineOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [mobilePropsOpen, setMobilePropsOpen] = useState(false);
   const [artifactsOpenRequest, setArtifactsOpenRequest] = useState<{
@@ -8238,6 +8240,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     ) : null}
                   </>
                 ) : null}
+                {issue?.id && resolvedCompanyId && !issue.conversationAgentId ? (
+                  <button
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                    onClick={() => {
+                      setRunRoutineOpen(true);
+                      setMoreOpen(false);
+                    }}
+                  >
+                    <Repeat className="h-3 w-3" />
+                    Run routine…
+                  </button>
+                ) : null}
                 {privacyMenuItems}
                 <TaskTreeControlMenuItems
                   scope={treeControlScope}
@@ -8298,6 +8312,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             </Popover>
                 )}
               </IssuePrivacyActions>
+              {runRoutineOpen && issue?.id && resolvedCompanyId ? (
+                <RunRoutineForTaskDialog
+                  open={runRoutineOpen}
+                  onOpenChange={setRunRoutineOpen}
+                  companyId={resolvedCompanyId}
+                  issue={{ id: issue.id, identifier: issue.identifier ?? null, title: issue.title }}
+                />
+              ) : null}
         </div>
       </div>
 

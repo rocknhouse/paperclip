@@ -192,6 +192,12 @@ export const runRoutineSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
   assigneeAgentId: z.string().guid().optional().nullable(),
+  /**
+   * Task to create this run's task under (its origin). Omitted: an agent run
+   * defaults to the task it is working on; otherwise the routine's configured
+   * parent. `null`: the routine's configured parent.
+   */
+  parentIssueId: z.string().guid().optional().nullable(),
   idempotencyKey: z.string().trim().max(255).optional().nullable(),
   source: z.enum(["manual", "api"]).optional().default("manual"),
   executionWorkspaceId: z.string().guid().optional().nullable(),

@@ -384,6 +384,7 @@ import {
 } from "../services/issues.js";
 import {
   loadParentChainWith,
+  loadSubtreeHeight,
   placeTaskParent,
   planParentChange,
   type IssueParentDepthPolicy,
@@ -13531,8 +13532,9 @@ export function issueRoutes(
       const effectiveParentId = watchdogProductBugFollowUp
         ? null
         : (runDelegationParentId ?? rawCreateBody.parentId);
-      // Board users nest freely. Agents build at most parent → child trees: a
-      // deeper request is placed beside the requester, never rejected. The
+      // Board users nest freely. Agents nest up to the agent task depth limit
+      // (agentTaskMaxDepth): a deeper request is placed beside the requester,
+      // never rejected. The
       // service applies the same placement; authorization below checks both the
       // requested parent and the parent that is actually written.
       // Watchdog-scoped runs are authorized for the watched subtree, so their
@@ -14117,8 +14119,8 @@ export function issueRoutes(
         description: createBody.description,
       });
       // Board users nest freely, and watchdog follow-ups are located by parent.
-      // Other agents build at most parent → child trees: a child of a child is
-      // placed beside it instead (never rejected).
+      // Other agents nest up to the agent task depth limit: a child past it is
+      // placed beside the requester instead (never rejected).
       const childSerializationContext =
         await resolveWatchdogFollowUpSerializationContext(req, parent);
       const childParentDepthPolicy: IssueParentDepthPolicy =
@@ -15390,8 +15392,9 @@ export function issueRoutes(
           ...(updateFields.description !== undefined && updateFields.description !== existing.description ? [updateFields.description ?? ""] : []),
         ],
       });
-      // Board users move tasks to any depth. An agent move into a child is
-      // placed beside it, and an agent move of a task with children is skipped,
+      // Board users move tasks to any depth. An agent move that would take the
+      // task (or its deepest descendant) past the agent depth limit is placed
+      // beside the requested parent, or skipped when the task has children,
       // both with a notice instead of an error.
       // The service places the move again and rejects it if the tree changed
       // after this check (`expectedParentId`); it also keeps the requested
@@ -15405,17 +15408,13 @@ export function issueRoutes(
         updateFields.parentId !== existing.parentId
       ) {
         const requestedParentId = updateFields.parentId;
-        const [existingChild] = await db
-          .select({ id: issueRows.id })
-          .from(issueRows)
-          .where(and(eq(issueRows.companyId, existing.companyId), eq(issueRows.parentId, existing.id)))
-          .limit(1);
-        const currentParent = existingChild && existing.parentId ? await svc.getById(existing.parentId) : null;
+        const subtreeHeight = await loadSubtreeHeight(db, existing.companyId, existing.id);
+        const currentParent = subtreeHeight > 0 && existing.parentId ? await svc.getById(existing.parentId) : null;
         const parentPlan = planParentChange(
           existing,
           await loadRouteParentChain(existing.companyId, requestedParentId),
           requestedParentId,
-          Boolean(existingChild),
+          subtreeHeight,
           currentParent ? { id: currentParent.id, identifier: currentParent.identifier ?? null } : null,
           parentDepthPolicy,
         );

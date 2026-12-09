@@ -2,7 +2,10 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
-import type { Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { loadRunBoundIssue } from "../services/issue-creation-source.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import {
   createRoutineSchema,
   createDocumentAnnotationCommentSchema,
@@ -39,6 +42,8 @@ const listRoutinesQuerySchema = z.object({
   unfiled: z.enum(["true", "false"]).optional(),
 });
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function routineRoutes(
   db: Db,
   options: { pluginWorkerManager?: PluginWorkerManager } = {},
@@ -50,6 +55,55 @@ export function routineRoutes(
   const documentAnnotationsSvc = documentAnnotationService(db);
   const access = accessService(db);
   const routineDocumentKey = "description";
+
+  /** Whether the caller may change this task, which creating a run's task under it requires. */
+  async function canMutateIssue(req: Request, issue: typeof issues.$inferSelect) {
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "issue:mutate",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        status: issue.status,
+      },
+    });
+    return decision.allowed;
+  }
+
+  /**
+   * The parent (origin) task for a manual routine run. An explicit
+   * `parentIssueId` must be a task in the routine's company that the caller may
+   * change, and not a conversation. When it is omitted, an agent's run defaults
+   * to the task that run is working on, as `POST /issues` does, and falls back
+   * to no run parent when that task is missing, a conversation or not writable.
+   * `null` keeps the routine's configured parent.
+   */
+  async function resolveRunParentIssueId(req: Request, companyId: string, requested: string | null | undefined) {
+    if (requested === null) return null;
+    if (typeof requested === "string") {
+      const issue = await db.select().from(issues)
+        .where(and(eq(issues.id, requested), eq(issues.companyId, companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!issue || !(await canMutateIssue(req, issue))) {
+        throw unprocessable("Parent issue not found or not writable");
+      }
+      if (issue.conversationAgentId) throw unprocessable("A conversation cannot be the parent of a routine run's task");
+      return issue.id;
+    }
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || !UUID_PATTERN.test(req.actor.runId)) return null;
+    const run = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, req.actor.runId), eq(heartbeatRuns.companyId, companyId)))
+      .then((rows) => rows[0] ?? null);
+    if (!run || run.agentId !== req.actor.agentId) return null;
+    const source = await loadRunBoundIssue(db, run);
+    if (!source || source.conversationAgentId) return null;
+    return (await canMutateIssue(req, source)) ? source.id : null;
+  }
 
   function parseBooleanQuery(value: unknown) {
     return value === true || value === "true" || value === "1";
@@ -791,7 +845,26 @@ export function routineRoutes(
     await assertBoardCanAssignTasks(req, routine.companyId);
     // Starting another agent's routine starts that agent's work, as an assignment does.
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
-    const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
+    const parentIssueId = await resolveRunParentIssueId(req, routine.companyId, req.body.parentIssueId);
+    // Assigning work under a task is an interaction with that task's owner. The
+    // dispatch transaction checks (and locks) only the routine's configured
+    // parent; a per-run parent is checked here, without a row lock, because the
+    // run's task is created on another connection and its foreign key check
+    // would wait on a lock held by the dispatch transaction.
+    if (parentIssueId && req.actor.type === "agent" && req.actor.agentId) {
+      await assertAgentInteraction(db, {
+        companyId: routine.companyId,
+        actorAgentId: req.actor.agentId,
+        operation: "assign",
+        targetAgentId: req.body.assigneeAgentId ?? routine.assigneeAgentId ?? null,
+        parentIssueId,
+      });
+    }
+    const { parentIssueId: _requestedParentIssueId, ...body } = req.body;
+    const input = {
+      ...(req.actor.type === "agent" ? { ...body, source: "manual" as const } : body),
+      ...(parentIssueId ? { parentIssueId } : {}),
+    };
     const run = await svc.runRoutine(routine.id, input, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? null : null,
@@ -808,7 +881,7 @@ export function routineRoutes(
       action: "routine.run_triggered",
       entityType: "routine_run",
       entityId: run.id,
-      details: { routineId: routine.id, source: run.source, status: run.status },
+      details: { routineId: routine.id, source: run.source, status: run.status, ...(parentIssueId ? { parentIssueId } : {}) },
     });
     res.status(202).json(run);
   });
