@@ -17,6 +17,7 @@ import {
   documents,
   executionWorkspaces,
   goals,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueDocuments,
@@ -75,6 +76,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(issueRelations);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(workspaceOperations);
     await db.delete(issues);
@@ -592,9 +594,16 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       details: expect.objectContaining({
         reason: "newer_comment_not_delivered",
         commentIds: [commentId],
+        comments: [expect.objectContaining({ id: commentId, body: "The requested scope is already specified." })],
       }),
     });
     expect(await interactionsSvc.listForIssue(fixture.issueId)).toEqual([]);
+    // The refusal delivered the comment to the run, so the same run may ask now.
+    expect(await interactionsSvc.create(
+      { id: fixture.issueId, companyId: fixture.companyId },
+      questionCreateInput(fixture.runId),
+      { agentId: fixture.agentId, runId: fixture.runId },
+    )).toMatchObject({ kind: "ask_user_questions", status: "pending" });
   });
 
   it("allows a source-run question when the newer human comment is explicitly delivered", async () => {

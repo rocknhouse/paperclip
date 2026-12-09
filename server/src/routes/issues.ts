@@ -78,6 +78,7 @@ import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { recordTaskHistoryRead } from "../services/queued-comment-delivery.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -18265,11 +18266,48 @@ export function issueRoutes(
       order,
       limit,
     });
+    if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId && comments.length > 0) {
+      await recordAgentRunCommentRead({
+        companyId: issue.companyId,
+        issueId: issue.id,
+        agentId: req.actor.agentId,
+        runId: req.actor.runId,
+        comments,
+      }).catch((err) =>
+        logger.warn({ err, runId: req.actor.runId, issueId: issue.id },
+          "could not record the comments an agent run read"));
+    }
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id,
         await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, comments)),
     );
   });
+
+  /**
+   * A running run of this agent on this task read these comments (at these
+   * revisions). Native runs record the same through their task-history tool.
+   * A legacy run reads comments only through this route, so without this
+   * record it could never show that it saw a comment that arrived after its
+   * wake, and a question it asks would be refused as
+   * `newer_comment_not_delivered` for the rest of the run (RNH-114,
+   * 2026-12-08).
+   */
+  async function recordAgentRunCommentRead(input: {
+    companyId: string; issueId: string; agentId: string; runId: string;
+    comments: ReadonlyArray<{ id: string; updatedAt: Date | string }>;
+  }) {
+    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "running"),
+      or(eq(heartbeatRuns.nativeIssueId, input.issueId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
+    )).limit(1);
+    if (!run) return;
+    await recordTaskHistoryRead(db, {
+      companyId: input.companyId, agentId: input.agentId, runId: input.runId,
+      comments: input.comments.map((comment) => ({ id: comment.id, updatedAt: new Date(comment.updatedAt) })),
+    });
+  }
 
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */
   function throwForQueuedCommentMutationError(error: unknown): never {
