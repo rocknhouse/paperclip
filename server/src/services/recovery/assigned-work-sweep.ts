@@ -43,6 +43,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
+import { ASSIGNED_WORK_INVARIANT_SOURCE } from "./assigned-work-dispatch-gate.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
@@ -73,7 +74,7 @@ import {
 /** Activity action recorded for every automatic continuation. It is also the
  * durable claim two servers serialize on, and the per-task rate-limit ledger. */
 export { ASSIGNED_WORK_CONTINUED_ACTION };
-export const ASSIGNED_WORK_CONTINUATION_SOURCE = "issue.assigned_work_invariant";
+export const ASSIGNED_WORK_CONTINUATION_SOURCE = ASSIGNED_WORK_INVARIANT_SOURCE;
 export const STRANDED_TRANSIENT_CONTINUED_OUTCOME = "stranded_transient_continued";
 /** Repairs per process per minute, so a deploy with many violations does not
  * start hundreds of runs at once. The rest are deferred, newest first. */

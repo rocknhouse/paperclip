@@ -348,7 +348,9 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
-import { legacyDispositionRepairSuppressedResult } from "./pre-dispatch-execution-evidence.js";
+import { assignedWorkContinuationSuppressedResult, legacyDispositionRepairSuppressedResult } from "./pre-dispatch-execution-evidence.js";
+import { assignedWorkContinuationDispatchBlock } from "./recovery/assigned-work-dispatch-gate.js";
+import { isDispositionRepairWakeContext } from "../modules/wake-queue/index.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
@@ -1373,6 +1375,7 @@ export function heartbeatService(
     finalizeAgentStatus,
     getAgent,
     cancelRunInternal,
+    releaseScheduledRunAheadOfDeferredWake,
     toAgentOrgRow,
     getAgentInvokability,
     budgets,
@@ -1610,6 +1613,35 @@ export function heartbeatService(
 
   function cancelRunInternal(...args: Parameters<typeof runControl.cancelRunInternal>) {
     return runControl.cancelRunInternal(...args);
+  }
+
+  /**
+   * A wake was just deferred behind this scheduled run. A scheduled
+   * disposition repair or assigned-work continuation is checked at dispatch
+   * and dropped when the task no longer needs it, for example because a
+   * person's wake now waits behind it. Run that same check now instead of at
+   * the run's due time (up to 8 minutes later for a repair), so the deferred
+   * wake starts right away. The checks read the same state either way: the
+   * deferred wake stays pending until this run releases the task.
+   */
+  async function releaseScheduledRunAheadOfDeferredWake(runId: string) {
+    const run = await getRun(runId);
+    if (!run || run.status !== "scheduled_retry") return null;
+    const repair = isDispositionRepairWakeContext(run.contextSnapshot);
+    const block = repair
+      ? await recovery.legacyRepairDispatchBlock(run.id)
+      : await assignedWorkContinuationDispatchBlock(db, run.id);
+    if (!block) return null;
+    const at = new Date();
+    return cancelRunInternal(run.id, repair
+      ? `Disposition repair suppressed: ${block}` : `Assigned-work continuation suppressed: ${block}`, {
+      expectedStatus: "scheduled_retry",
+      errorCode: repair ? "legacy_disposition_repair_suppressed" : "assigned_work_continuation_suppressed",
+      resultJson: repair ? legacyDispositionRepairSuppressedResult(block, at) : assignedWorkContinuationSuppressedResult(block, at),
+      eventMessage: "scheduled run dropped: a wake deferred behind it owns the next turn",
+      eventPayload: { reason: block },
+      suppressImmediateRecovery: true,
+    });
   }
 
   function resumeExecutionWaitComments(...args: Parameters<typeof runControl.resumeExecutionWaitComments>) {
@@ -3193,6 +3225,24 @@ export function heartbeatService(
           });
           if (cancelled.updated) {
             await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });
+            await releaseIssueExecutionAndPromote(cancelled.run!, { suppressImmediateRecovery: true });
+            await finalizeAgentStatus(run.agentId, "cancelled");
+          }
+          return { dispatched: false };
+        }
+        // An assigned-work continuation that is no longer needed (the task
+        // recorded its next step, or a person's own wake waits behind it) is
+        // dropped the same way, before adapter bootstrap.
+        const continuationBlock = await assignedWorkContinuationDispatchBlock(db, run.id);
+        if (continuationBlock) {
+          const suppressedAt = new Date();
+          const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+            finishedAt: suppressedAt, errorCode: "assigned_work_continuation_suppressed",
+            error: `Assigned-work continuation suppressed: ${continuationBlock}`,
+            resultJson: assignedWorkContinuationSuppressedResult(continuationBlock, suppressedAt),
+          });
+          if (cancelled.updated) {
+            await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: continuationBlock });
             await releaseIssueExecutionAndPromote(cancelled.run!, { suppressImmediateRecovery: true });
             await finalizeAgentStatus(run.agentId, "cancelled");
           }
