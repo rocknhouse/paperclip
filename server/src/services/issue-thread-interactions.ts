@@ -19,6 +19,7 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
+import { recordTaskHistoryRead, taskHistoryReadsForRun } from "./queued-comment-delivery.js";
 import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
@@ -5391,6 +5392,9 @@ export function issueThreadInteractionService(
       let sourceIdentityContextId: string | null = null;
       let sourceRunContext: Record<string, unknown> | null = null;
       let sourceRunCreatedAt: Date | null = null;
+      let sourceRunAgentId: string | null = null;
+      // Comments a refused question returned to its run (newer_comment_not_delivered).
+      let commentsDeliveredByRefusal: Array<{ id: string; updatedAt: Date }> = [];
       if (data.sourceRunId) {
         const sourceRun = await db
           .select({
@@ -5423,6 +5427,7 @@ export function issueThreadInteractionService(
         }
         sourceRunContext = sourceRun.contextSnapshot;
         sourceRunCreatedAt = sourceRun.createdAt;
+        sourceRunAgentId = sourceRun.agentId;
         originCommentIds = [...new Set([...originCommentIds, ...await currentContinuationOrigins(db, issue.companyId, issue.id, sourceRun.contextSnapshot)])];
         sourceIdentityContextId = actor.identityContextId ?? sourceRun.activeIdentityContextId;
         if (sourceIdentityContextId) {
@@ -5509,7 +5514,13 @@ export function issueThreadInteractionService(
             const delivered = deliveredContinuationCommentIds(sourceRunContext);
             if (delivered.known) {
               const newerHumanComments = await tx
-                .select({ id: issueComments.id })
+                .select({
+                  id: issueComments.id,
+                  body: issueComments.body,
+                  authorUserId: issueComments.authorUserId,
+                  createdAt: issueComments.createdAt,
+                  updatedAt: issueComments.updatedAt,
+                })
                 .from(issueComments)
                 .where(
                   and(
@@ -5524,15 +5535,41 @@ export function issueThreadInteractionService(
                     gte(issueComments.createdAt, sourceRunCreatedAt),
                   ),
                 );
+              // The run also has a comment it read in the task history
+              // itself, at that revision or later: a legacy run's
+              // GET /issues/:id/comments, a native run's history tool, or
+              // this refusal's own response (below). Without this a legacy
+              // run could never ask once a person commented mid-run (RNH-114,
+              // 2026-12-08): reading the comments did not count.
+              const readByRun = new Map(
+                (await taskHistoryReadsForRun(tx as unknown as Db, {
+                  companyId: issue.companyId,
+                  runId: data.sourceRunId!,
+                })).map((read) => [read.commentId, read.revision.getTime()]),
+              );
               const undelivered = newerHumanComments.filter(
-                (comment) => !delivered.ids.has(comment.id),
+                (comment) =>
+                  !delivered.ids.has(comment.id) &&
+                  !((readByRun.get(comment.id) ?? -Infinity) >=
+                    Math.floor(comment.updatedAt.getTime())),
               );
               if (undelivered.length > 0) {
+                commentsDeliveredByRefusal = undelivered.map((comment) => ({
+                  id: comment.id,
+                  updatedAt: comment.updatedAt,
+                }));
                 throw conflict(
-                  "New user comments arrived after this run's context; continue after queued comments are delivered",
+                  "New user comments arrived after this run's context. They are included here and are now recorded as read by this run: take them into account, then ask again (or act on them instead).",
                   {
                     reason: "newer_comment_not_delivered",
                     commentIds: undelivered.map((comment) => comment.id),
+                    comments: undelivered.map((comment) => ({
+                      id: comment.id,
+                      authorUserId: comment.authorUserId,
+                      createdAt: comment.createdAt.toISOString(),
+                      body: comment.body,
+                    })),
+                    retryable: true,
                   },
                 );
               }
@@ -5754,6 +5791,21 @@ export function issueThreadInteractionService(
         created = result.row;
         superseded = result.supersededRows;
       } catch (error) {
+        // Only the run's own agent receives this response as that run.
+        if (commentsDeliveredByRefusal.length > 0 && data.sourceRunId && sourceRunAgentId &&
+            actor.agentId === sourceRunAgentId) {
+          // The refusal carries these comments to the run, so the run has
+          // now read them; its next ask passes the guard above. Recorded
+          // after the rollback, outside the refused transaction.
+          await recordTaskHistoryRead(db, {
+            companyId: issue.companyId,
+            agentId: sourceRunAgentId,
+            runId: data.sourceRunId,
+            comments: commentsDeliveredByRefusal,
+          }).catch((recordError) =>
+            logger.warn({ err: recordError, runId: data.sourceRunId },
+              "could not record the comments a refused question returned to its run"));
+        }
         if (
           !normalizedData.idempotencyKey ||
           !isUniqueViolation(error, ISSUE_THREAD_INTERACTION_IDEMPOTENCY_CONSTRAINT)
