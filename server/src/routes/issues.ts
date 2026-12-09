@@ -7433,7 +7433,7 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: { resumeIntent?: boolean; closingIssue?: boolean } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7480,7 +7480,11 @@ export function issueRoutes(
       return false;
     }
 
-    if (issue.status === "blocked") {
+    // Closing a blocked issue (done/cancelled) does not resume it, so its
+    // unresolved blockers must not keep it open. Cancelled blockers never
+    // resolve on their own, so without this an agent could never close an
+    // issue whose blocker was cancelled (a superseded review round, for one).
+    if (issue.status === "blocked" && options.closingIssue !== true) {
       const readiness = await svc.getDependencyReadiness(issue.id);
       if (readiness.unresolvedBlockerCount > 0) {
         res.status(409).json({
@@ -15600,7 +15604,11 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          closingIssue:
+            typeof updateFields.status === "string" &&
+            isClosedIssueStatus(updateFields.status),
+        }))
       ) {
         return;
       }

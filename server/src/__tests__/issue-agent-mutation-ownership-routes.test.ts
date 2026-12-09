@@ -2091,6 +2091,54 @@ describe("agent issue mutation checkout ownership", () => {
     },
   );
 
+  describe("assigned agent leaving blocked while a blocker is unresolved", () => {
+    const cancelledBlockerId = "77777777-7777-4777-8777-777777777777";
+    beforeEach(() => {
+      const blocked = makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId });
+      mockIssueService.getById.mockResolvedValue(blocked);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...blocked,
+        ...patch,
+      }));
+      // A cancelled blocker never resolves its dependents.
+      mockIssueService.getDependencyReadiness.mockResolvedValue({
+        issueId,
+        blockerIssueIds: [cancelledBlockerId],
+        unresolvedBlockerIssueIds: [cancelledBlockerId],
+        unresolvedBlockerCount: 1,
+        allBlockersDone: false,
+        isDependencyReady: false,
+        pendingFinalizeBlockerIssueIds: [],
+      });
+    });
+
+    it.each(["cancelled", "done"])("lets the agent close the issue as %s", async (status) => {
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status }),
+        expect.anything(),
+        undefined,
+        expect.any(Array),
+      );
+    });
+
+    it.each(["todo", "in_progress", "in_review"])("still refuses moving the issue to %s", async (status) => {
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+      expect(res.body.details?.unresolvedBlockerIssueIds).toEqual([cancelledBlockerId]);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+  });
+
   it("rejects recovery-owner reassignment of an independently agent-owned source", async () => {
     mockIssueService.getById.mockResolvedValue(
       makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }),
