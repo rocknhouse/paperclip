@@ -6,6 +6,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUAT
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
+import { PARKED_SUBTASKS_CODE, parkedSubtasksMessage } from "../parked-subtasks-guard.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
 
@@ -221,6 +222,11 @@ export function arbitrateNativeStatus(input: {
   completionClaimPolicyAccepted?: boolean;
   /** Canonical exact-output human verdicts, only for an explicitly opted-in requirement. */
   requiredQualityReviewSatisfied?: boolean;
+  /**
+   * Backlog subtasks (any depth) that keep the agent from closing this task,
+   * read by the server; empty when none or when a human answered "finish anyway".
+   */
+  parkedSubtasks?: string[];
   allowIncompleteContinuation?: boolean;
   /**
    * True when the issue already has a durable unresolved dependency edge.
@@ -558,6 +564,15 @@ export function arbitrateNativeStatus(input: {
       reasonCode: "required_quality_review_incomplete", unblockDescriptor: null,
       effects: [{ kind: "release_checkout" }, { kind: "record_recovery", cause: "required_quality_review_incomplete",
         nextAction: "Request or resume the task's required quality review for exact output versions; do not repeat completed work or create a generic completion approval.", agentId: input.agentId }],
+    };
+  }
+  if (input.parkedSubtasks?.length && input.assessment.reportedDisposition === "done") {
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "in_progress", toStatus: "in_progress",
+      reasonCode: PARKED_SUBTASKS_CODE, unblockDescriptor: null,
+      effects: [{ kind: "release_checkout" }, { kind: "record_recovery", cause: PARKED_SUBTASKS_CODE,
+        nextAction: parkedSubtasksMessage(input.parkedSubtasks), agentId: input.agentId }],
     };
   }
   const evidenceComplete =

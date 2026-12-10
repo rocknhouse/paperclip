@@ -79,6 +79,18 @@ describe("native status authority", () => {
     expect(arbitrate({ requiredQualityReviewSatisfied: false, governanceGate: { kind: "interaction", id: "quality" } }))
       .toMatchObject({ toStatus: "in_review", reasonCode: "governed_gate_pending" });
   });
+  it("keeps a native Done open while subtasks are parked and tells the agent what to do", () => {
+    const held = arbitrate({ parkedSubtasks: ["RNH-582", "RNH-583"] });
+    expect(held).toMatchObject({ statusAction: "in_progress", toStatus: "in_progress", reasonCode: "parked_subtasks" });
+    expect(held.effects).toEqual([{ kind: "release_checkout" }, { kind: "record_recovery", cause: "parked_subtasks",
+      nextAction: "RNH-582, RNH-583 are in Backlog. Post the unpark card on this task and set it in_review (RULES.md, Parked subtasks).",
+      agentId: expect.any(String) }]);
+    expect(arbitrate({ completionClaimPolicyAccepted: true, parkedSubtasks: ["RNH-9"] }))
+      .toMatchObject({ toStatus: "in_progress", reasonCode: "parked_subtasks" });
+    expect(arbitrate({ parkedSubtasks: [] })).toMatchObject({ toStatus: "done" });
+    const blocked = assessment({ reportedDisposition: "blocked" });
+    expect(arbitrate({ assessment: blocked, parkedSubtasks: ["RNH-9"] }).reasonCode).not.toBe("parked_subtasks");
+  });
   it("waits on a published external review without creating human attention", () => {
     const wait = assessment({ reportedDisposition: "yielded",
       continuation: { kind: "response_wake", summary: "Wait for the PR update", idempotencyKey: "pr-wait" } });

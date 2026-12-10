@@ -228,6 +228,7 @@ import {
   normalizeIssueExecutionPolicy,
 } from "./issue-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
+import { assertNoParkedSubtasksOnDone } from "./parked-subtasks-guard.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
@@ -12331,6 +12332,11 @@ export function issueService(db: Db) {
         if ((patch.status ?? receiptExisting.status) === "done" &&
             (receiptExisting.status !== "done" || issueData.executionPolicy !== undefined)) {
           await assertRequiredQualityReviewComplete(tx as Db, { ...receiptExisting, executionPolicy: issueData.executionPolicy === undefined ? receiptExisting.executionPolicy : issueData.executionPolicy }, true);
+        }
+        // Paperclip never wakes Backlog tasks: an agent may not close a task
+        // over parked subtasks without the board's answer (RULES.md, Parked subtasks).
+        if (patch.status === "done" && receiptExisting.status !== "done") {
+          await assertNoParkedSubtasksOnDone(tx as Db, { issue: receiptExisting, actorAgentId, actorUserId });
         }
         if (actorRunId) await assertNoCaseHandoffMutation(tx, actorRunId, id);
         if (expectedStatusVersion !== undefined && (
