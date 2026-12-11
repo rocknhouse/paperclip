@@ -197,6 +197,7 @@ const retryWaitMessages: Record<string, string> = {
   cancelled_by_operator: "This attempt was stopped. Send a new message to continue from saved work.",
   // A new click replaces a Retry declined for its requester's access with a
   // fresh attempt under the clicker's access, so Retry stays available.
+  held_run_not_retryable: "Retry cannot restart the older stopped attempt. Send a new message to continue from saved work.",
   retry_authority_denied: "Retry could not start with the requesting user's access. Press Retry to start it with yours.",
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
   // An edited saved message can never be replayed; only new input continues.

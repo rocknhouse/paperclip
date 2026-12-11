@@ -151,7 +151,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
       ...queuedCommentIdsFromRunContext(contextSnapshot),
     ])];
-    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
+    // An answer that released a held run must not hand that run's already read
+    // comment, still named by the saved answer wake, back as a new instruction.
+    const release = parseObject(contextSnapshot.explicitUserContinuation);
+    const answerReleasedHold = typeof release.interactionId === "string" && release.commentId === null;
+    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId || answerReleasedHold) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
 

@@ -3616,6 +3616,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);
             if (!pending || (!opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
+                !(opts.questionAnswerRequestId === executionWaitRequestId &&
+                  await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
@@ -5247,6 +5249,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
+            // An answer that released a held run is the new input. That run's
+            // already read comment is not delivered again as an instruction.
+            if (explicitContinuation.interactionId && explicitContinuation.commentId === null) {
+              delete enrichedContextSnapshot.wakeCommentId;
+              delete enrichedContextSnapshot.wakeCommentIds;
+              delete enrichedContextSnapshot.commentId;
+            }
           }
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {

@@ -15,7 +15,8 @@ export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | st
 }
 
 const REFUSALS_A_CLICK_CANNOT_CHANGE: ReadonlySet<string> = new Set([
-  "cancelled_by_operator", "retry_source_changed", "workspace_owner_stop_required", "previous_execution_unverified",
+  "cancelled_by_operator", "held_run_not_retryable", "retry_source_changed", "workspace_owner_stop_required",
+  "previous_execution_unverified",
 ]);
 
 export function heldRetryOffersRetry(reason: string | null | undefined, cleanupSettling = false): boolean {

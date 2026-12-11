@@ -496,6 +496,11 @@ export async function buildExecutionContinuation(input: {
     const retryAuthorization = taskRetry && taskRetry.generationId === taskRetryWake?.id
       && taskRetry.actorId === taskRetryWake.requestedByActorId
       ? object(object(taskRetryWake.payload?.taskRetry).continuation) : {};
+    // A Retry of a completed run releases an older failed run. Admission records
+    // that exact pair; the click itself keeps naming the run the user saw.
+    const retriesOlderHold = (value: Record<string, unknown>) => Boolean(taskRetry && predecessor &&
+      value.retriedRunId === taskRetry.sourceRunId &&
+      priorRuns.some(run => run.id === taskRetry.sourceRunId && run.status === "succeeded"));
     const continuationAuthorizations = [...reconciliations.map(row => object(row.evidence.explicitUserContinuation)),
       ...(recordedQueue ? [object(object(recordedQueue.payload?.queuedCommentInterrupt).continuation)] : []),
       retryAuthorization]
@@ -525,7 +530,7 @@ export async function buildExecutionContinuation(input: {
                   object(value.automaticRetry).sourceRunId === explicitUserSource && issue.executionRunId === input.runId &&
                   priorRuns.some(run => run.id === value.runId && run.retryOfRunId === explicitUserSource)
                 : taskRetryWake.runId === value.runId &&
-                  object(taskRetryWake.payload?.taskRetry).sourceRunId === value.previousRunId)
+                  (object(taskRetryWake.payload?.taskRetry).sourceRunId === value.previousRunId || retriesOlderHold(value)))
           : failedRunId
           ? value.failedRunId === failedRunId && retryWakes.some(wake =>
               wake.runId === value.runId && wake.requestedByActorId === value.actorId &&
