@@ -41,7 +41,7 @@ import {
   userStopBoundaryAt,
 } from "../run-cancellation.js";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
-import { readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
@@ -745,7 +745,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (run.runtimeMode === "native" || cancelledPreparation) {
         const ids = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId,
           queuedCommentIdsFromWakePayload(payload));
-        if (!ids.length) continue;
+        if (!ids.length) {
+          if (queuedInteractionId(payload) && await resumeSavedAnswer(run, issueId, wake, payload, context)) break;
+          continue;
+        }
         payload = withQueuedCommentIdsInWakePayload(payload, ids);
         context = withQueuedCommentIdsInRunContext(context, ids);
         commentId = ids.at(-1)!;
@@ -767,6 +770,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           gt(issueComments.createdAt, userStopBoundaryAt(run)!),
         ));
         if (!comment?.body.trim()) continue;
+      } else if (queuedInteractionId(payload) &&
+          !(await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId,
+            queuedCommentIdsFromWakePayload(payload))).length) {
+        if (await resumeSavedAnswer(run, issueId, wake, payload, context)) break;
+        continue;
       } else {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
@@ -789,6 +797,32 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+  }
+
+  /** A saved answer whose wake carries no unread comment is itself the user's
+   * new input. Admission verifies it again before any run starts. */
+  async function resumeSavedAnswer(run: { id: string; companyId: string; agentId: string }, issueId: string,
+    wake: typeof agentWakeupRequests.$inferSelect, payload: Record<string, unknown>, context: Record<string, unknown>) {
+    if (wake.requestedByActorType !== "user") return false;
+    const reason = readNonEmptyString(context.wakeReason) ?? wake.reason;
+    let wait = null as { reason: string; message: string } | null;
+    const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
+      agentId: run.agentId, actorType: wake.requestedByActorType, actorId: wake.requestedByActorId,
+      reason, commentId: deriveCommentId(context, payload), successorRunId: randomUUID(), dryRun: true,
+      interactionPayload: payload,
+      onBlocked: (reason, message) => { wait = { reason, message }; },
+    });
+    if (!admitted?.interactionId) {
+      if (wait) await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
+      return false;
+    }
+    await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"],
+      triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
+      reason, payload, contextSnapshot: context,
+      requestedByActorType: "user", requestedByActorId: wake.requestedByActorId,
+      questionAnswerRequestId: wake.id,
+      idempotencyKey: `remote-stop-answer:${run.id}:${wake.id}` }, wake.id);
+    return true;
   }
 
   async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }) {

@@ -153,6 +153,8 @@ export type QueuedRunFacts = {
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
+  /** Verified under the issue lock: admission released this run from the task's current wait for this answer. */
+  isReleasedAnswerWait?: boolean;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
@@ -524,7 +526,9 @@ export function decideQueuedRunStaleness(
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask &&
+        // Nor does the todo task from which this answer released a failed run.
+        !(facts.issueStatus === "todo" && facts.isReleasedAnswerWait === true),
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {
