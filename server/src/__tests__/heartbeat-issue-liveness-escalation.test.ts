@@ -18,6 +18,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueQuestionResponseDeliveries,
   issueRelations,
   issueRecoveryActions,
   issueThreadInteractions,
@@ -51,7 +52,7 @@ const mockAdapterExecute = vi.hoisted(() =>
 );
 
 vi.mock("../telemetry.ts", () => ({
-  getTelemetryClient: () => ({ track: vi.fn() }),
+  getTelemetryClient: () => ({ track: vi.fn(), trackDynamic: vi.fn() }),
 }));
 
 vi.mock("@paperclipai/shared/telemetry", async () => {
@@ -78,6 +79,8 @@ vi.mock("../adapters/index.ts", async () => {
 import { heartbeatService } from "../services/heartbeat.ts";
 import { attentionService } from "../services/attention.ts";
 import { issueService } from "../services/issues.ts";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.ts";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.ts";
 import { toolActionDeliveryService } from "../services/tool-action-delivery.ts";
 import { escalateExhaustedIssueReviewPathRecovery } from "../services/recovery/review-path-recovery-escalation.ts";
 import { runningProcesses } from "../adapters/index.ts";
@@ -133,6 +136,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     await db.delete(toolActionDeliveries);
     await db.delete(toolActionRequests);
     await db.delete(toolInvocations);
+    await db.delete(issueQuestionResponseDeliveries);
     await db.delete(issueThreadInteractions);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
@@ -656,6 +660,109 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       const current = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]);
       expect(current.status).toBe(change === "completed" ? "done" : "in_review");
       if (change === "monitor") expect(current.monitorNextCheckAt).not.toBeNull();
+    },
+  );
+
+  /** A finished review-path repair run on a task that is still in review. */
+  async function seedFinishedReviewRepair() {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local",
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Merge step", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user" });
+    const [repairRun] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, issueId, status: "succeeded",
+      createdAt: new Date(Date.now() - 30 * 60_000), finishedAt: new Date(Date.now() - 20 * 60_000),
+      contextSnapshot: { issueId, wakeReason: "issue_review_path_lost", reviewPathRecoveryAttempt: 1 },
+    }).returning();
+    return { companyId, agentId, issueId, repairRun: repairRun! };
+  }
+
+  it("runs the answer to a question a review repair asked when recovery checks the task before the answer is delivered", async () => {
+    const { companyId, agentId, issueId, repairRun } = await seedFinishedReviewRepair();
+    const [question] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      createdByAgentId: agentId, sourceRunId: repairRun.id,
+      payload: { version: 1, questions: [{ id: "next", prompt: "How should I proceed?", selectionMode: "single",
+        options: [{ id: "fix", label: "Fix first" }, { id: "merge", label: "Merge as is" }] }] },
+    }).returning();
+    await issueThreadInteractionService(db).answerQuestions({ id: issueId, companyId }, question!.id,
+      { answers: [{ questionId: "next", optionIds: ["fix"] }] }, { userId: "responsible-user" });
+
+    // The answer's own commit signals this sweep, so it can run before the
+    // request that saved the answer has queued the assignee's run.
+    const heartbeat = heartbeatService(db);
+    expect((await heartbeat.reconcileStrandedAssignedIssues()).escalated).toBe(0);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("in_review");
+
+    const execute = mockAdapterExecute.getMockImplementation()!;
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await issueService(db).update(issueId, { status: "done" });
+      return execute();
+    });
+    await questionResponseDeliveryService(db, { heartbeat }).deliver(question!.id);
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalledOnce();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${question!.id}`));
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.runId!)))[0]!.status).toBe("succeeded");
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("done");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+  });
+
+  it.each(["pending", "delivering", "failed", "fallback_queued", "paused_assignee", "other_task"] as const)(
+    "reads an answered question as a review path only while its delivery is outstanding (%s)",
+    async (state) => {
+      const { companyId, agentId, issueId, repairRun } = await seedFinishedReviewRepair();
+      const [question] = await db.insert(issueThreadInteractions).values({
+        companyId, issueId, kind: "ask_user_questions", status: "answered", createdByAgentId: agentId, sourceRunId: repairRun.id,
+        payload: { version: 1, questions: [] }, result: { version: 1, answers: [] }, resolvedAt: new Date(Date.now() - 10 * 60_000),
+      }).returning();
+      const outstanding = state === "pending" || state === "delivering";
+      await db.insert(issueQuestionResponseDeliveries).values({
+        companyId, issueId, interactionId: question!.id, correlationId: `question-response:${question!.id}`, payloadSha256: "hash",
+        status: state === "paused_assignee" || state === "other_task" ? "pending" : state,
+      });
+      if (state === "paused_assignee") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      if (state === "other_task") {
+        // Another task's delivery is no path for this one.
+        const otherIssueId = randomUUID();
+        await db.insert(issues).values({ id: otherIssueId, companyId, title: "Other", status: "in_review", assigneeAgentId: agentId });
+        await db.update(issueQuestionResponseDeliveries).set({ issueId: otherIssueId });
+      }
+      const issue = (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      const attention = (await issueService(db).listReviewAttention(companyId, [issue])).get(issueId)!;
+      expect(attention.paths.filter((path) => path.kind === "queued_wake")).toHaveLength(outstanding ? 1 : 0);
+      expect(attention.state).toBe(outstanding ? "covered" : "stalled");
+      const action = await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId });
+      expect(Boolean(action)).toBe(!outstanding);
+    },
+  );
+
+  it.each(["accepted", "rejected"] as const)(
+    "gives a card that was just %s time to queue its run before blocking the task",
+    async (status) => {
+      const { companyId, agentId, issueId, repairRun } = await seedFinishedReviewRepair();
+      const resolvedAt = new Date();
+      const [card] = await db.insert(issueThreadInteractions).values({
+        companyId, issueId, kind: "request_confirmation", status, createdByAgentId: agentId, sourceRunId: repairRun.id,
+        payload: { version: 1, prompt: "Merge?" }, result: { version: 1, outcome: status }, resolvedAt,
+      }).returning();
+      const heartbeat = heartbeatService(db);
+      const onDeferredDeadline = vi.fn();
+      expect((await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId, onDeferredDeadline })).escalated).toBe(0);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("in_review");
+      // The sweep must look again by itself: a run that is never queued signals nothing.
+      expect(onDeferredDeadline).toHaveBeenCalledWith(resolvedAt.getTime() + 30_000);
+
+      await db.update(issueThreadInteractions).set({ resolvedAt: new Date(Date.now() - 31_000) }).where(eq(issueThreadInteractions.id, card!.id));
+      expect((await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId, onDeferredDeadline })).escalated).toBe(1);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
     },
   );
 

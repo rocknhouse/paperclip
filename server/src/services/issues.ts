@@ -4959,6 +4959,7 @@ async function listIssueReviewAttentionMap(
     recoveryActionRows,
     recoveryIssueRows,
     toolReviewContinuationRows,
+    questionDeliveryRows,
     externalResponseWaits,
     userRows,
   ] = await Promise.all([
@@ -5167,6 +5168,41 @@ async function listIssueReviewAttentionMap(
           ),
         ),
       ),
+    // An answer commits with its delivery row; the assignee's run is queued only
+    // when that row is delivered. Until then the row is the task's next step.
+    dbOrTx
+      .select({
+        id: issueQuestionResponseDeliveries.id,
+        companyId: issueQuestionResponseDeliveries.companyId,
+        issueId: issueQuestionResponseDeliveries.issueId,
+        agentId: issues.assigneeAgentId,
+        status: sql<string>`'queued'`,
+        reason: sql<string>`'question_response'`,
+        createdAt: issueQuestionResponseDeliveries.createdAt,
+      })
+      .from(issueQuestionResponseDeliveries)
+      .innerJoin(
+        issues,
+        and(
+          eq(issues.id, issueQuestionResponseDeliveries.issueId),
+          eq(issues.companyId, companyId),
+        ),
+      )
+      .innerJoin(
+        agents,
+        and(
+          eq(agents.id, issues.assigneeAgentId),
+          eq(agents.companyId, companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(issueQuestionResponseDeliveries.companyId, companyId),
+          inArray(issueQuestionResponseDeliveries.issueId, reviewIds),
+          inArray(issueQuestionResponseDeliveries.status, ["pending", "delivering"]),
+          notInArray(agents.status, ["paused", "terminated", "pending_approval"]),
+        ),
+      ),
     readExternalReviewWaits(reviewIds),
     userIds.size > 0
       ? dbOrTx
@@ -5245,7 +5281,7 @@ async function listIssueReviewAttentionMap(
     relations: [],
     agents: agentRows,
     activeRuns: activeRunRows,
-    queuedWakeRequests: [...wakeRows, ...toolReviewContinuationPaths],
+    queuedWakeRequests: [...wakeRows, ...toolReviewContinuationPaths, ...questionDeliveryRows],
     pendingInteractions: interactionRows,
     pendingApprovals: approvalRows,
     externalResponseWaits,
@@ -5289,7 +5325,7 @@ async function listIssueReviewAttentionMap(
     ).map((row) => [row.id, row]),
   );
   const wakeReasonById = new Map(
-    ([...wakeRows, ...toolReviewContinuationPaths] as Array<{ id: string; reason: string | null }>).map((row) => [
+    ([...wakeRows, ...toolReviewContinuationPaths, ...questionDeliveryRows] as Array<{ id: string; reason: string | null }>).map((row) => [
       row.id,
       row.reason,
     ]),
