@@ -15,6 +15,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { readRequiredQualityReview } from "../required-quality-review.js";
+import { parkedLabels, readParkedSubtasks } from "../parked-subtasks-guard.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
@@ -1823,6 +1824,8 @@ export async function finalizeNativeRun(input: {
       }, authoritativeIssue) : null;
     if (supersededMonitorWait && supersededMonitorWait.resultId !== resultRow.id) throw new NativeStatusRaceError();
     const qualityReview = await readRequiredQualityReview(input.db, authoritativeIssue);
+    // Read like the quality review; the committer rechecks it under the issue lock.
+    const parkedSubtasks = parkedLabels((await readParkedSubtasks(input.db, authoritativeIssue)).blocking);
     // The configured review stage a completion would start, decided as the
     // issue route decides `status: "done"`. Review runs keep their own path.
     const reviewStage = isConversation(authoritativeIssue) || reviewContext
@@ -1830,6 +1833,7 @@ export async function finalizeNativeRun(input: {
     await cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id));
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
+      parkedSubtasks,
       executionStageApprovedByRun: await executionStageApprovedByRun(input.db, run, authoritativeIssue),
       executionReviewStageStarts: reviewStage.kind === "starts",
       caseHandoffAuthorized: Boolean(await assertNativeCaseHandoffResult(input.db, run.id, authoritativeIssue.id, result)),

@@ -78,6 +78,7 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
+import { readParkedSubtasks } from "../parked-subtasks-guard.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
@@ -1975,6 +1976,12 @@ export async function commitNativeStatusDecision(input: {
     // decision made without it; the finalizer recomputes against the policy.
     if (input.decision.statusAction === "done" && !isConversation(issue) &&
         completionReviewStageEntry(issue, originRun?.agentId ?? "").kind !== "none") {
+      throw new NativeStatusRaceError();
+    }
+    // A subtask parked since the decision was made cannot be closed over; the
+    // finalizer recomputes and tells the agent (RULES.md, Parked subtasks).
+    if (input.decision.statusAction === "done" && issue.status !== "done" && originRun?.agentId &&
+        (await readParkedSubtasks(tx as unknown as Db, issue)).blocking.length > 0) {
       throw new NativeStatusRaceError();
     }
     if (input.decision.statusAction === "done") {

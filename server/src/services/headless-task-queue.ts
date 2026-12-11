@@ -44,6 +44,7 @@ import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-chann
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { assertRequiredQualityReviewComplete } from "./required-quality-review.js";
+import { assertNoParkedSubtasksOnDone } from "./parked-subtasks-guard.js";
 import {
   validateSchemaBlocks,
 } from "./headless-schemas.js";
@@ -1204,6 +1205,9 @@ export async function completeTaskClaim(
     }
 
     await assertRequiredQualityReviewComplete(tx as unknown as Db, issue, true);
+    // An agent principal's userId is only the user it acts for; routes treat it as an agent.
+    await assertNoParkedSubtasksOnDone(tx as unknown as Db, { issue, actorAgentId: actor.agentId,
+      actorUserId: actor.principalType === "agent" ? null : actor.userId });
     if (actor.agentId) {
       const [pendingToolReview] = await tx
         .select({ id: toolActionRequests.id })
