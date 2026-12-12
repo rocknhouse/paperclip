@@ -1,5 +1,5 @@
-import { and, desc, eq, getTableColumns, or, sql } from "drizzle-orm";
-import { agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, getTableColumns, gt, or, sql } from "drizzle-orm";
+import { agents, heartbeatRuns, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -20,10 +20,16 @@ import {
 import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 import { hasUnconsumedIssueMonitorPath } from "./issue-graph-liveness.js";
 
-/** A spent repair wake must leave an operator action, never another automatic wake. */
+/** Resolving a card commits first and queues the assignee's run right after, in
+ * the same request. The commit itself signals this recovery, so a card resolved
+ * this recently may still be about to queue its run. */
+const RESOLVED_CARD_WAKE_GRACE_MS = 30_000;
+
+/** A spent repair wake must leave an operator action, never another automatic wake.
+ * `onDeferred` receives the time to check again when the decision has to wait. */
 export async function escalateExhaustedIssueReviewPathRecovery(
   db: Db,
-  input: { run: typeof heartbeatRuns.$inferSelect; issueId: string },
+  input: { run: typeof heartbeatRuns.$inferSelect; issueId: string; onDeferred?: (at: number) => void },
 ) {
   const { run, issueId } = input;
   const publications: ActivityPublication[] = [];
@@ -70,6 +76,22 @@ export async function escalateExhaustedIssueReviewPathRecovery(
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1)
       .then((rows) => rows[0] ?? null);
     if (latestRun?.id !== run.id || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return null;
+
+    // A card resolved before the repair is the path this repair was for; only
+    // one resolved since then can still owe the task a run.
+    const graceStart = Date.now() - RESOLVED_CARD_WAKE_GRACE_MS;
+    const resolvedCard = await tx.select({ resolvedAt: issueThreadInteractions.resolvedAt }).from(issueThreadInteractions)
+      .where(and(
+        eq(issueThreadInteractions.companyId, run.companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        gt(issueThreadInteractions.resolvedAt, new Date(Math.max(graceStart, run.createdAt.getTime()))),
+      ))
+      .orderBy(desc(issueThreadInteractions.resolvedAt)).limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (resolvedCard?.resolvedAt) {
+      input.onDeferred?.(resolvedCard.resolvedAt.getTime() + RESOLVED_CARD_WAKE_GRACE_MS);
+      return null;
+    }
 
     const consumedPathRef = reviewPathConsumedRefFromRun({
       runId: run.id, issueId, contextSnapshot: run.contextSnapshot,

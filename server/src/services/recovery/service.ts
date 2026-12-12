@@ -5090,9 +5090,17 @@ export function recoveryService(
         const [repairRun] = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id),
         ));
-        if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId: issue.id })) {
+        let deferred = false;
+        if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, {
+          run: repairRun, issueId: issue.id,
+          onDeferred: (at) => { deferred = true; opts?.onDeferredDeadline?.(at); },
+        })) {
           result.escalated += 1;
           result.issueIds.push(issue.id);
+          continue;
+        }
+        if (deferred) {
+          result.skipped += 1;
           continue;
         }
       }
