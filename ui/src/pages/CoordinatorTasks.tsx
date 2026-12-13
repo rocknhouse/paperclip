@@ -35,6 +35,7 @@ import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { contextAncestorSortTimes } from "@/lib/task-list-ancestors";
 import { loadTaskListView, saveTaskListView, taskListViews, taskListViewStorageKey, type TaskListView } from "@/lib/task-list-views";
 import { normalizeTaskViewKey, ORGANIZATION_SCOPED_PARAMS, taskView } from "@/lib/task-views";
 import type { Issue } from "@paperclipai/shared";
@@ -201,15 +202,22 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const agentById = new Map(agents.data?.map(agent => [agent.id, agent]));
   const projectById = new Map(projects.data?.map(project => [project.id, project]));
   const records = (needsAttention ? attentionTasks.flatMap(task => task.data ?? []) : tasks.data?.pages.flatMap(page => page.items) ?? []) as Issue[];
-  const unreadIds = new Set(view === "unread" ? records.map(issue => issue.id) : []);
-  const parentIds = view === "unread" ? [...new Set(records.flatMap(issue =>
-    issue.parentId && !unreadIds.has(issue.parentId) ? [issue.parentId] : []))].sort() : [];
+  const recordIds = new Set(records.map(issue => issue.id));
+  const unreadIds = view === "unread" ? recordIds : new Set<string>();
+  const nestsUnloadedParents = view === "all" && layout === "list" && !archivedView
+    && !deferredQuery && !participantAgentId && !workspaceIds.length && !originKind && !updatedBefore;
+  const parentIds = view === "unread" || nestsUnloadedParents ? [...new Set(records.flatMap(issue =>
+    issue.parentId && !recordIds.has(issue.parentId) ? [issue.parentId] : []))].sort() : [];
+  const parentArchive = nestsUnloadedParents ? inboxArchive : undefined;
+  const parentScopeKey = [...queryKeys.issues.list(companyId!), "coordinator-ancestors", userId, view, ...(parentArchive ? [PERSONAL_ARCHIVE_QUERY_KEY, parentArchive] : [])];
   const parentContext = useQuery({
-    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-unread-ancestors", userId, parentIds],
+    queryKey: [...parentScopeKey, parentIds],
     enabled: !!companyId && parentIds.length > 0,
+    placeholderData: (previous: Issue[] | undefined, previousQuery) => nestsUnloadedParents
+      && JSON.stringify(previousQuery?.queryKey.slice(0, -1)) === JSON.stringify(parentScopeKey) ? previous : undefined,
     queryFn: async ({ signal }) => {
       const parents: Issue[] = [];
-      const seen = new Set(records.map(issue => issue.id));
+      const seen = new Set(recordIds);
       let ids = parentIds;
       while (ids.length) {
         for (const id of ids) seen.add(id);
@@ -217,7 +225,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
         for (let offset = 0; offset < ids.length; offset += 100) {
           rows.push(...await issuesApi.listCompact(companyId!, {
             ids: ids.slice(offset, offset + 100), projection: "index", limit: 100,
-            includeAgentCreatedTasks: true, includeRoutineExecutions: true,
+            includeAgentCreatedTasks: true, includeRoutineExecutions: true, inboxArchive: parentArchive,
           }, { signal }) as Issue[]);
         }
         parents.push(...rows);
@@ -226,7 +234,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
       return parents;
     },
   });
-  const recordsWithContext = [...records, ...(view === "unread" ? parentContext.data ?? [] : [])];
+  const contextRecords = parentIds.length ? (parentContext.data ?? []).filter(issue => !recordIds.has(issue.id)) : [];
+  const recordsWithContext = [...records, ...contextRecords];
+  const sortTimes = contextAncestorSortTimes(records, nestsUnloadedParents ? contextRecords : [], serverSortDir);
   const scopedRecords = needsAttention && workspaceIds.length ? records.filter(issue =>
     workspaceIds.includes(issue.executionWorkspaceId ?? "") || workspaceIds.includes(issue.projectWorkspaceId ?? "")) : recordsWithContext;
   const items: TaskListItem[] = [...new Map(scopedRecords.map(issue => [issue.id, issue])).values()].map(issue => ({
@@ -236,6 +246,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     assignee: issue.assigneeAgentId ? agentById.get(issue.assigneeAgentId)?.name ?? "Unknown agent" : users.get(issue.assigneeUserId ?? "")?.label ?? formatUserLabel(issue.assigneeUserId),
     assigneeAgent: agentById.get(issue.assigneeAgentId ?? ""),
     assigneeUserAvatarUrl: users.get(issue.assigneeUserId ?? "")?.image,
+    sortUpdatedAt: sortTimes.get(issue.id),
   }));
   const collection = useTaskListCollection({ items, companyId, userId, query, onQueryChange: setQuery, view: needsAttention ? "all" : view,
     layout, onLayoutChange: setLayout,
@@ -333,7 +344,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     update.reset();
     void (needsAttention ? attention.refetch() : tasks.refetch());
     for (const task of attentionTasks) void task.refetch();
-    if (view === "unread" && parentIds.length) void parentContext.refetch();
+    if (parentIds.length) void parentContext.refetch();
     void agents.refetch(); void projects.refetch(); void directory.refetch(); void labels.refetch();
     if (collection.filters.liveOnly) void liveRuns.refetch();
   };
@@ -348,6 +359,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
         agents: agents.data ?? [], projects: projects.data ?? [], labels: labels.data ?? [], currentUserId: userId, creators: collection.creators }} />
     {error ? <div role="alert" className="flex items-center gap-2 text-sm text-destructive"><span>{error instanceof Error ? error.message : "Could not load tasks"}</span><Button variant="outline" size="sm" onClick={retry}>Retry</Button></div> : null}
     {rowDetailsError ? <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><span>Task details couldn’t load.</span><Button variant="ghost" size="sm" onClick={() => void retryRowDetails()}>Retry</Button></div> : null}
+    {nestsUnloadedParents && parentContext.error ? <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><span>Some parent tasks couldn’t load.</span><Button variant="ghost" size="sm" onClick={() => void parentContext.refetch()}>Retry</Button></div> : null}
     {pending ? <p role="status" className="text-sm text-muted-foreground">Loading tasks…</p> : !error && <>
       <div hidden={collection.layout !== "list"} className="design-task-list-panel">{collection.matchingItems.length ? <TaskList key={companyId}
         items={(needsAttention ? collection.matchingItems : collection.visibleItems).map(enrichItem)} allItems={collection.companyItems.map(enrichItem)}
