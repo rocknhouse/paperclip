@@ -1519,6 +1519,13 @@ async function inspectGitWorktreeBranchIncoherence(input: {
   const plainLanguageReason = inProgressOperation
     ? `${basePlainLanguageReason} An interrupted git ${GIT_IN_PROGRESS_OPERATION_LABELS[inProgressOperation]} is still in progress in this worktree.`
     : basePlainLanguageReason;
+  const contention = await findGitWorktreeBranchContention({
+    db: input.db ?? null,
+    sourceIssue: input.sourceIssue,
+    executionWorkspaceId: input.executionWorkspaceId ?? null,
+    worktreePath: input.worktreePath,
+    actualBranchName: input.actualBranchName,
+  });
   const canCheckoutRecordedBranch =
     cleanliness === "clean" && expectedBranchExists && sameHead && registeredBranchMatchesHead;
   const canAdoptForwardActualBranch =
@@ -1535,14 +1542,32 @@ async function inspectGitWorktreeBranchIncoherence(input: {
     ancestryVerdict === "ancestor" &&
     !sameHead &&
     registeredBranchMatchesHead;
+  // An agent that inspects another commit (for example a pull request head) with
+  // `git checkout --detach` leaves a HEAD that is not forward of the recorded
+  // branch. Nobody works on a detached HEAD by name, so returning to the recorded
+  // branch is safe once its commit stays reachable. A diverged *named* branch is
+  // different: it may be another task's work, so it stays fail-closed.
+  const canReturnDetachedHeadToRecordedBranch =
+    cleanliness === "clean" &&
+    expectedBranchExists &&
+    input.actualBranchName === null &&
+    ancestryVerdict === "diverged" &&
+    !inProgressOperation &&
+    !contention &&
+    registeredBranchMatchesHead;
   const eligible =
-    canCheckoutRecordedBranch || canAdoptForwardActualBranch || canAttachRecordedBranchToDetachedHead;
+    canCheckoutRecordedBranch ||
+    canAdoptForwardActualBranch ||
+    canAttachRecordedBranchToDetachedHead ||
+    canReturnDetachedHeadToRecordedBranch;
   const safeRepairReason = eligible
     ? canCheckoutRecordedBranch
       ? "clean worktree and expected branch points at the current HEAD"
       : canAdoptForwardActualBranch
         ? "clean worktree and checked-out branch is forward of the recorded branch"
-        : "clean detached worktree HEAD is forward of the recorded branch"
+        : canAttachRecordedBranchToDetachedHead
+          ? "clean detached worktree HEAD is forward of the recorded branch"
+          : "clean detached worktree HEAD can be kept on a branch before returning to the recorded branch"
     : cleanliness !== "clean"
       ? inProgressOperation
         ? `worktree is not clean and a git ${GIT_IN_PROGRESS_OPERATION_LABELS[inProgressOperation]} is in progress`
@@ -1566,14 +1591,6 @@ async function inspectGitWorktreeBranchIncoherence(input: {
     expectedHeadSha,
     actualHeadSha,
   });
-  const contention = await findGitWorktreeBranchContention({
-    db: input.db ?? null,
-    sourceIssue: input.sourceIssue,
-    executionWorkspaceId: input.executionWorkspaceId ?? null,
-    worktreePath: input.worktreePath,
-    actualBranchName: input.actualBranchName,
-  });
-
   return {
     reason: GIT_WORKTREE_BRANCH_INCOHERENCE_REASON,
     fingerprint,
@@ -2025,6 +2042,77 @@ async function quarantineDirtyWorktreeBranchIncoherence(input: {
   }
 }
 
+/**
+ * Returns a clean worktree from a detached, diverged HEAD to its recorded branch.
+ * The detached commit is kept: if no branch, remote branch or tag contains it, a
+ * rescue branch is created on it first. No existing ref moves.
+ */
+async function returnDetachedHeadToRecordedBranch(input: {
+  repoRoot: string;
+  worktreePath: string;
+  expectedBranchName: string;
+  sourceIssue: ExecutionWorkspaceIssueRef | null;
+  evidence: GitWorktreeBranchIncoherenceEvidence;
+  detachedHeadSha: string;
+  phase?: "worktree_prepare" | "workspace_finalize";
+  recorder?: WorkspaceOperationRecorder | null;
+}): Promise<{ rescueBranch: string | null }> {
+  const { evidence, expectedBranchName, detachedHeadSha } = input;
+  const phase = input.phase ?? "worktree_prepare";
+  const metadata = {
+    repoRoot: input.repoRoot,
+    worktreePath: input.worktreePath,
+    expectedBranchName,
+    actualBranchName: null,
+    detachedHeadSha,
+    branchIncoherenceRepair: true,
+    detachedHeadReturn: true,
+    fingerprint: evidence.fingerprint,
+    sourceIssueId: evidence.sourceIssueId,
+    executionWorkspaceId: evidence.executionWorkspaceId,
+  };
+  try {
+    await assertGitIndexIsUnlocked(input.worktreePath);
+    const containingRef = await runGit(
+      ["for-each-ref", "--count=1", "--format=%(refname)", `--contains=${detachedHeadSha}`,
+        "refs/heads", "refs/remotes", "refs/tags"],
+      input.repoRoot,
+    );
+    const rescueBranch = containingRef ? null : buildDirtyQuarantineRescueBranch(input.sourceIssue);
+    if (rescueBranch) {
+      await recordGitOperation(input.recorder, {
+        phase,
+        args: ["branch", "--no-track", rescueBranch, detachedHeadSha],
+        cwd: input.worktreePath,
+        metadata: { ...metadata, rescueBranch },
+        successMessage: `Kept detached commit ${formatShortSha(detachedHeadSha)} on rescue branch ${rescueBranch}\n`,
+        failureLabel: `git branch ${rescueBranch} ${formatShortSha(detachedHeadSha)}`,
+      });
+    }
+    await recordGitOperation(input.recorder, {
+      phase,
+      // A clean status hides ignored files. Stop rather than overwrite one that
+      // the recorded branch tracks.
+      args: ["checkout", "--no-overwrite-ignore", expectedBranchName],
+      cwd: input.worktreePath,
+      metadata: { ...metadata, rescueBranch },
+      successMessage: `Returned git worktree at ${input.worktreePath} from detached commit ${formatShortSha(detachedHeadSha)} to ${expectedBranchName}\n`,
+      failureLabel: `git checkout ${expectedBranchName}`,
+    });
+    const repairedBranch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], input.worktreePath)
+      .catch(() => null);
+    if (repairedBranch !== expectedBranchName) {
+      throw new Error(`checkout completed but HEAD is ${formatBranchForMessage(repairedBranch)}`);
+    }
+    return { rescueBranch };
+  } catch (error) {
+    evidence.safeRepair.succeeded = false;
+    evidence.safeRepair.reason =
+      `return from detached HEAD failed: ${error instanceof Error ? error.message : String(error)}`;
+    throw branchIncoherenceValidationFailure(evidence);
+  }
+}
+
 async function recordForwardBranchReconcileOperation(input: {
   recorder?: WorkspaceOperationRecorder | null;
   phase?: "worktree_prepare" | "workspace_finalize";
@@ -2434,6 +2522,33 @@ export async function ensureGitWorktreeBranchCoherent(input: {
       reconciledForward: false,
       warnings: [
         `${warningPrefix} The detached HEAD contained the recorded branch plus newer commits, so Paperclip moved the recorded branch to that HEAD.`,
+      ],
+    };
+  }
+
+  if (
+    currentBranch === null &&
+    evidence.provenance.ancestryVerdict === "diverged" &&
+    evidence.provenance.actualHeadSha
+  ) {
+    const detachedHeadSha = evidence.provenance.actualHeadSha;
+    const { rescueBranch } = await returnDetachedHeadToRecordedBranch({
+      repoRoot: input.repoRoot,
+      worktreePath: input.worktreePath,
+      expectedBranchName,
+      sourceIssue: input.sourceIssue,
+      evidence,
+      detachedHeadSha,
+      phase: input.reconcileOperationPhase,
+      recorder: input.recorder ?? null,
+    });
+    evidence.safeRepair.succeeded = true;
+    evidence.safeRepair.reason = "clean detached worktree was returned to the recorded branch";
+    return {
+      branchName: expectedBranchName,
+      reconciledForward: false,
+      warnings: [
+        `Execution workspace at ${input.worktreePath} was on detached commit ${formatShortSha(detachedHeadSha)}, so Paperclip returned it to recorded branch "${expectedBranchName}".${rescueBranch ? ` The commit is kept on rescue branch "${rescueBranch}".` : ""} Use a separate worktree to inspect another commit.`,
       ],
     };
   }

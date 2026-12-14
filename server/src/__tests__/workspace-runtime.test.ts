@@ -34,6 +34,7 @@ import {
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   cleanupExecutionWorkspaceArtifacts,
+  ensureGitWorktreeBranchCoherent,
   ensurePersistedExecutionWorkspaceAvailable,
   ensureServerWorkspaceLinksCurrent,
   ensureRuntimeServicesForRun,
@@ -3065,6 +3066,161 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(branchName);
     await expect(readGit(worktreePath, ["rev-parse", "HEAD"])).resolves.toBe(detachedHead);
   }, 15_000);
+
+  describe("a clean detached HEAD that is not forward of the recorded branch", () => {
+    const recordedBranch = "PAP-460-merge-task";
+
+    async function commitFile(cwd: string, file: string, content = `${file}\n`) {
+      await fs.writeFile(path.join(cwd, file), content, "utf8");
+      await runGit(cwd, ["add", "-f", file]);
+      await runGit(cwd, ["commit", "-m", `Add ${file}`]);
+      return await readGit(cwd, ["rev-parse", "HEAD"]);
+    }
+
+    // The pull request branch starts before the base moves; the task worktree is
+    // created from the moved base. Its branch is then no ancestor of the PR head.
+    async function createMovedBaseFixture() {
+      const repoRoot = await createTempRepo();
+      const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", recordedBranch);
+      await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+      await runGit(repoRoot, ["checkout", "-b", "fix/pull-request"]);
+      const pullRequestHead = await commitFile(repoRoot, "pull-request.txt");
+      await runGit(repoRoot, ["checkout", "main"]);
+      const recordedHead = await commitFile(repoRoot, "base-moved.txt");
+      await runGit(repoRoot, ["worktree", "add", "-b", recordedBranch, worktreePath, "main"]);
+      return { repoRoot, worktreePath, pullRequestHead, recordedHead };
+    }
+
+    function makeCoherent(
+      fixture: { repoRoot: string; worktreePath: string },
+      options: Partial<Parameters<typeof ensureGitWorktreeBranchCoherent>[0]> = {},
+    ) {
+      return ensureGitWorktreeBranchCoherent({
+        repoRoot: fixture.repoRoot,
+        worktreePath: fixture.worktreePath,
+        expectedBranchName: recordedBranch,
+        sourceIssue: { id: "issue-460", identifier: "PAP-460", title: "Merge task" },
+        executionWorkspaceId: "execution-workspace-460",
+        enableWorkspaceBranchReconcileForward: true,
+        ...options,
+      });
+    }
+
+    const rescueBranches = (repoRoot: string) =>
+      readGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads/paperclip/rescue"]);
+
+    async function expectRejectedInPlace(
+      fixture: { repoRoot: string; worktreePath: string; recordedHead: string },
+      head: string,
+      safeRepair: Record<string, unknown>,
+    ) {
+      await expect(makeCoherent(fixture)).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: { workspaceValidation: { cleanliness: "clean", safeRepair: expect.objectContaining(safeRepair) } },
+      });
+      await expect(readGit(fixture.worktreePath, ["rev-parse", "HEAD"])).resolves.toBe(head);
+      await expect(readGit(fixture.repoRoot, ["rev-parse", recordedBranch])).resolves.toBe(fixture.recordedHead);
+    }
+
+    it("starts the next run on the recorded branch after a run left a pull request head checked out", async () => {
+      const { repoRoot, worktreePath, pullRequestHead, recordedHead } = await createMovedBaseFixture();
+      await runGit(worktreePath, ["checkout", "--detach", pullRequestHead]);
+
+      const restored = await ensurePersistedExecutionWorkspaceAvailable({
+        base: {
+          baseCwd: repoRoot,
+          source: "project_primary",
+          projectId: "project-1",
+          workspaceId: "workspace-1",
+          repoUrl: null,
+          repoRef: "HEAD",
+        },
+        workspace: {
+          id: "execution-workspace-460",
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          cwd: worktreePath,
+          providerRef: worktreePath,
+          projectId: "project-1",
+          projectWorkspaceId: "workspace-1",
+          repoUrl: null,
+          baseRef: "HEAD",
+          branchName: recordedBranch,
+          metadata: RUNTIME_OWNED_GIT_BRANCH_METADATA,
+        },
+        issue: { id: "issue-460", identifier: "PAP-460", title: "Merge task" },
+        agent: { id: "agent-1", name: "Codex Coder", companyId: "company-1" },
+        enableWorkspaceBranchReconcileForward: true,
+      });
+
+      expect(restored?.branchName).toBe(recordedBranch);
+      expect(restored?.warnings).toEqual(expect.arrayContaining([
+        expect.stringContaining("Paperclip returned it to recorded branch"),
+      ]));
+      await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(recordedBranch);
+      await expect(readGit(worktreePath, ["rev-parse", "HEAD"])).resolves.toBe(recordedHead);
+      // The pull request branch already holds the commit.
+      await expect(readGit(repoRoot, ["rev-parse", "fix/pull-request"])).resolves.toBe(pullRequestHead);
+      await expect(rescueBranches(repoRoot)).resolves.toBe("");
+    }, 15_000);
+
+    it("keeps a commit that no ref contains on a rescue branch", async () => {
+      const fixture = await createMovedBaseFixture();
+      await runGit(fixture.worktreePath, ["checkout", "--detach", fixture.pullRequestHead]);
+      const unsavedCommit = await commitFile(fixture.worktreePath, "only-here.txt");
+      const { recorder, operations } = createWorkspaceOperationRecorderDouble();
+
+      const result = await makeCoherent(fixture, { recorder, reconcileOperationPhase: "workspace_finalize" });
+
+      const rescueBranch = await rescueBranches(fixture.repoRoot);
+      expect(rescueBranch).toMatch(/^paperclip\/rescue\/PAP-460\//);
+      await expect(readGit(fixture.repoRoot, ["rev-parse", rescueBranch])).resolves.toBe(unsavedCommit);
+      expect(result).toMatchObject({ branchName: recordedBranch, reconciledForward: false });
+      expect(result.warnings).toEqual([expect.stringContaining(rescueBranch)]);
+      await expect(readGit(fixture.worktreePath, ["branch", "--show-current"])).resolves.toBe(recordedBranch);
+      await expect(readGit(fixture.worktreePath, ["rev-parse", "HEAD"])).resolves.toBe(fixture.recordedHead);
+      expect(operations.map((operation) => operation.phase)).toEqual(["workspace_finalize", "workspace_finalize"]);
+      expect(operations[1]).toMatchObject({
+        metadata: { detachedHeadReturn: true, detachedHeadSha: unsavedCommit, rescueBranch },
+      });
+    }, 15_000);
+
+    it("returns a HEAD that is behind the recorded branch without losing the branch's work", async () => {
+      const fixture = await createMovedBaseFixture();
+      const taskWork = await commitFile(fixture.worktreePath, "task-work.txt");
+      await runGit(fixture.worktreePath, ["checkout", "--detach", "HEAD~1"]);
+
+      await expect(makeCoherent(fixture)).resolves.toMatchObject({ branchName: recordedBranch });
+
+      await expect(readGit(fixture.worktreePath, ["branch", "--show-current"])).resolves.toBe(recordedBranch);
+      await expect(readGit(fixture.worktreePath, ["rev-parse", "HEAD"])).resolves.toBe(taskWork);
+      await expect(rescueBranches(fixture.repoRoot)).resolves.toBe("");
+    }, 15_000);
+
+    it("stays fail-closed while a git operation is in progress", async () => {
+      const fixture = await createMovedBaseFixture();
+      await runGit(fixture.worktreePath, ["checkout", "--detach", fixture.pullRequestHead]);
+      await runGit(fixture.worktreePath, ["bisect", "start"]);
+
+      await expectRejectedInPlace(fixture, fixture.pullRequestHead, { eligible: false, attempted: false });
+    }, 15_000);
+
+    it("does not overwrite an ignored file that the recorded branch tracks", async () => {
+      const fixture = await createMovedBaseFixture();
+      const recordedHead = await commitFile(fixture.worktreePath, "local.env", "tracked\n");
+      await runGit(fixture.worktreePath, ["checkout", "--detach", fixture.pullRequestHead]);
+      const detachedHead = await commitFile(fixture.worktreePath, ".gitignore", "local.env\n");
+      await fs.writeFile(path.join(fixture.worktreePath, "local.env"), "only copy\n", "utf8");
+
+      await expectRejectedInPlace({ ...fixture, recordedHead }, detachedHead, {
+        eligible: true,
+        attempted: true,
+        succeeded: false,
+        reason: expect.stringContaining("return from detached HEAD failed"),
+      });
+      await expect(fs.readFile(path.join(fixture.worktreePath, "local.env"), "utf8")).resolves.toBe("only copy\n");
+    }, 15_000);
+  });
 
   it("rejects dirty persisted git worktree branch incoherence with bounded recovery evidence", async () => {
     const repoRoot = await createTempRepo();
