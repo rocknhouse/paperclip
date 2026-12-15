@@ -79,6 +79,7 @@ import {
   isGoogleWorkspaceConnectorProfileId,
   appDefinitionForDeployment,
   isCloudOnlyConnectionMethod,
+  isToolConnectionAttentionHealth,
   GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE,
 } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
@@ -2563,7 +2564,12 @@ function StandardConnectionSetupFlow({
         <ConnectionChoiceList
           choices={existingConnections.map((connection) => ({
             id: connection.id, name: connection.name,
-            description: connection.status === "active" && connection.enabled ? "Ready to use" : "Setup needs attention",
+            // Same test the server applies when this choice is used: an
+            // active connection whose health needs attention is refused with
+            // "Finish and test this connection", so it must not read as ready.
+            description: connection.status === "active" && connection.enabled
+              && !isToolConnectionAttentionHealth(connection.healthStatus)
+              ? "Ready to use" : "Setup needs attention",
           }))}
           pendingId={existingConnectionPendingId}
           onSelect={async (id) => {

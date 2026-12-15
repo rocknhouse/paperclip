@@ -32,20 +32,31 @@ export function createOrganizationGrantStore(db: Db) {
   ) {
     const providerTenantWithOauth = (
       current: (typeof connectionGrants.$inferSelect)["providerTenant"],
-    ) =>
-      oauthProvenance
-        ? {
-            ...(current ?? {}),
-            oauth: {
-              ...(current?.oauth ?? {}),
-              scopes: oauthProvenance.scopes,
-              scopeSource: oauthProvenance.scopeSource,
-              unrequestedScopes: oauthProvenance.unrequestedScopes,
-              requestedScopes: oauthProvenance.requestedScopes,
-              consentedAt: new Date().toISOString(),
-            },
-          }
-        : current;
+    ) => {
+      if (!oauthProvenance) return current;
+      // A completed authorization replaces the grant's tokens with the
+      // connection's. Drop what described the replaced tokens: a refresh lease
+      // left by a refresh that never finished (which otherwise blocks every
+      // later refresh with "Reconnect this app", even right after a reconnect),
+      // and an access-token expiry written by an earlier grant refresh (which
+      // would hide the connection's fresh expiry and force a refresh at once).
+      const {
+        refreshLease: _replacedRefreshLease,
+        accessTokenExpiresAt: _replacedAccessTokenExpiresAt,
+        ...retainedOauth
+      } = current?.oauth ?? {};
+      return {
+        ...(current ?? {}),
+        oauth: {
+          ...retainedOauth,
+          scopes: oauthProvenance.scopes,
+          scopeSource: oauthProvenance.scopeSource,
+          unrequestedScopes: oauthProvenance.unrequestedScopes,
+          requestedScopes: oauthProvenance.requestedScopes,
+          consentedAt: new Date().toISOString(),
+        },
+      };
+    };
     const [existing] = await dbClient
       .select()
       .from(connectionGrants)
