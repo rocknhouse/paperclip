@@ -29,7 +29,7 @@ export const createTaskAction = {
   },
   "documentation": {
     "title": "Create task",
-    "description": "Create a task. When the user names an existing teammate or project, resolve their IDs with list_agents or list_projects and set assigneeActorId or projectId in this creation call. A todo task can start its assignee immediately; creating it for yourself and reassigning later can start the wrong agent. Persist initialPlan before execution. Use backlog to save or plan without starting work; backlog tasks never wake an agent. Omitted status means todo, subject to blockers. Include required inputs and constraints in self-contained task instructions.",
+    "description": "Create a task. Set projectId in this creation call whenever the task is work in a project's codebase (a change, fix or investigation in its repository), not only when the user names a project: resolve the ID with list_projects, or reuse your current task's projectId when the work stays in that project. A task without a project gets no project execution workspace (such as an isolated git worktree); it inherits a project only from its parent. When the user names an existing teammate, resolve their ID with list_agents and set assigneeActorId in this creation call. A todo task can start its assignee immediately; creating it for yourself and reassigning later can start the wrong agent. Persist initialPlan before execution. Use backlog to save or plan without starting work; backlog tasks never wake an agent. Omitted status means todo, subject to blockers. Include required inputs and constraints in self-contained task instructions.",
     "note": null
   },
   "examples": {
@@ -81,7 +81,7 @@ export const createTaskAction = {
       "operationId": "create_task",
       "version": 1,
       "title": "Create task",
-      "description": "Create a task. When the user names an existing teammate or project, resolve their IDs with list_agents or list_projects and set assigneeActorId or projectId in this creation call. A todo task can start its assignee immediately; creating it for yourself and reassigning later can start the wrong agent. Persist initialPlan before execution. Use backlog to save or plan without starting work; backlog tasks never wake an agent. Omitted status means todo, subject to blockers. Include required inputs and constraints in self-contained task instructions.",
+      "description": "Create a task. Set projectId in this creation call whenever the task is work in a project's codebase (a change, fix or investigation in its repository), not only when the user names a project: resolve the ID with list_projects, or reuse your current task's projectId when the work stays in that project. A task without a project gets no project execution workspace (such as an isolated git worktree); it inherits a project only from its parent. When the user names an existing teammate, resolve their ID with list_agents and set assigneeActorId in this creation call. A todo task can start its assignee immediately; creating it for yourself and reassigning later can start the wrong agent. Persist initialPlan before execution. Use backlog to save or plan without starting work; backlog tasks never wake an agent. Omitted status means todo, subject to blockers. Include required inputs and constraints in self-contained task instructions.",
       "exposure": "optional",
       "requiredClaims": [
         "delegation:tasks:create"
@@ -149,7 +149,7 @@ export const createTaskAction = {
               "string",
               "null"
             ],
-            "description": "Project ID from list_projects. Set the requested project in this creation call so the task does not inherit a different project."
+            "description": "Project ID from list_projects. Set it in this creation call for any task that works in a project's codebase, or when the user names a project. Without it the task takes its parent's project, or none and no project execution workspace."
           },
           "parentTaskId": {
             "type": [
