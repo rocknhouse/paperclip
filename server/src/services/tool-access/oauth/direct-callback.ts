@@ -1,7 +1,7 @@
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
 import { credentialScope } from "./client-settings.js";
-import { withoutOAuthRefreshLease } from "./refresh-leases.js";
+import { withoutOAuthGrantRefreshLease, withoutOAuthRefreshLease } from "./refresh-leases.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthDiscovery } from "./discovery.js";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
@@ -264,7 +264,9 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           providerTenant: {
             ...(existingUserGrant?.providerTenant ?? {}),
             oauth: {
-              ...asRecord(asRecord(existingUserGrant?.providerTenant).oauth),
+              // A lease left by a refresh that never finished guarded the
+              // replaced refresh token; keeping it would block this new one.
+              ...withoutOAuthGrantRefreshLease(asRecord(asRecord(existingUserGrant?.providerTenant).oauth)),
               strategy: "direct_oauth",
               accessTokenExpiresAt: expiresAt ?? undefined,
               scopes: grantedScopes.scopes,
