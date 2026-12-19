@@ -1402,7 +1402,15 @@ export function recoveryService(
     return newlyFinalizedBlocker.length === 0;
   }
 
-  async function hasPendingWakeInteraction(companyId: string, issueId: string) {
+  /**
+   * A pending card that wakes the assignee when answered. With
+   * `createdAtOrAfter`, only cards created at or after that time count.
+   */
+  async function hasPendingWakeInteraction(
+    companyId: string,
+    issueId: string,
+    opts: { createdAtOrAfter?: Date | null } = {},
+  ) {
     return db
       .select({ id: issueThreadInteractions.id })
       .from(issueThreadInteractions)
@@ -1415,6 +1423,9 @@ export function recoveryService(
             "wake_assignee",
             "wake_assignee_on_accept",
           ]),
+          opts.createdAtOrAfter
+            ? gte(issueThreadInteractions.createdAt, opts.createdAtOrAfter)
+            : undefined,
         ),
       )
       .limit(1)
@@ -6481,7 +6492,16 @@ export function recoveryService(
           continue;
         }
 
-        if (await hasPendingWakeInteraction(companyId, candidate.id)) {
+        // Only a card from this blocked cycle is what the task waits for. A card
+        // left pending from before the task went blocked (for example one the
+        // board keeps open on purpose) must not swallow the blockers-done wake:
+        // nothing else would wake the task. A task created as blocked has no
+        // blockedTransitionAt, so every pending card still counts there.
+        if (
+          await hasPendingWakeInteraction(companyId, candidate.id, {
+            createdAtOrAfter: candidate.blockedTransitionAt,
+          })
+        ) {
           result.interactionSkipped += 1;
           continue;
         }
