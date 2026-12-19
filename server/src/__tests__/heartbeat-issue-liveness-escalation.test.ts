@@ -925,6 +925,101 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     });
   });
 
+  describe("pending cards on a blocked dependent whose blockers are done", () => {
+    async function seedWithCard(opts: {
+      blockedAgoMs: number | null;
+      cardAgoMs: number;
+      continuationPolicy?: "wake_assignee" | "wake_assignee_on_accept";
+    }) {
+      const fixture = await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+      const now = Date.now();
+      await db.update(issues)
+        .set({ blockedTransitionAt: opts.blockedAgoMs === null ? null : new Date(now - opts.blockedAgoMs) })
+        .where(eq(issues.id, fixture.blockedIssueId));
+      await db.insert(issueThreadInteractions).values({
+        companyId: fixture.companyId,
+        issueId: fixture.blockedIssueId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: opts.continuationPolicy ?? "wake_assignee",
+        createdByAgentId: fixture.agentId,
+        payload: { version: 1, prompt: "Prerequisites done?" },
+        createdAt: new Date(now - opts.cardAgoMs),
+      });
+      return fixture;
+    }
+
+    it.each(["wake_assignee", "wake_assignee_on_accept"] as const)(
+      "wakes it when its only %s card is older than its blocked cycle",
+      async (continuationPolicy) => {
+        // RNH-1345: a card the board keeps open for days must not swallow the wake.
+        const { agentId, blockedIssueId } = await seedWithCard({
+          blockedAgoMs: 60_000,
+          cardAgoMs: 2 * 24 * 60 * 60_000,
+          continuationPolicy,
+        });
+
+        const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+        expect(result.healed).toBe(1);
+        expect(result.issueIds).toEqual([blockedIssueId]);
+        expect(result.interactionSkipped).toBe(0);
+        const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+        expect(wakes.map((wake) => wake.reason)).toContain("issue_blockers_resolved");
+      },
+    );
+
+    it("still waits for a card posted after it went blocked", async () => {
+      const { agentId } = await seedWithCard({ blockedAgoMs: 60_000, cardAgoMs: 30_000 });
+
+      const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+      expect(result.healed).toBe(0);
+      expect(result.interactionSkipped).toBe(1);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
+    });
+
+    it("still waits for a card posted at the moment it went blocked", async () => {
+      const { agentId } = await seedWithCard({ blockedAgoMs: 60_000, cardAgoMs: 60_000 });
+
+      const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+      expect(result.healed).toBe(0);
+      expect(result.interactionSkipped).toBe(1);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
+    });
+
+    it("still waits for any pending card when the task was created as blocked", async () => {
+      const { agentId } = await seedWithCard({ blockedAgoMs: null, cardAgoMs: 2 * 24 * 60 * 60_000 });
+
+      const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+      expect(result.healed).toBe(0);
+      expect(result.interactionSkipped).toBe(1);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
+    });
+
+    it("still waits when an old card and a card from this blocked cycle are both pending", async () => {
+      const fixture = await seedWithCard({ blockedAgoMs: 60_000, cardAgoMs: 2 * 24 * 60 * 60_000 });
+      await db.insert(issueThreadInteractions).values({
+        companyId: fixture.companyId,
+        issueId: fixture.blockedIssueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        createdByAgentId: fixture.agentId,
+        payload: { version: 1, questions: [{ id: "q", prompt: "A or B?", selectionMode: "single",
+          options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }] },
+        createdAt: new Date(Date.now() - 10_000),
+      });
+
+      const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+      expect(result.healed).toBe(0);
+      expect(result.interactionSkipped).toBe(1);
+    });
+  });
+
   it("heals a blocked dependent whose done blocker has no workspace finalize obligation", async () => {
     const { companyId, agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
