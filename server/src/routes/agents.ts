@@ -2770,6 +2770,13 @@ export function agentRoutes(
     );
   }
 
+  /** An agent never edits its own runtimeConfig (heartbeat policy, AI connection, flags): that is the operator's. */
+  function assertNoSelfRuntimeConfigEdit(req: Request, targetAgentId: string, requested: unknown, current: unknown) {
+    if (req.actor.type !== "agent" || req.actor.agentId !== targetAgentId) return;
+    if (isDeepStrictEqual(requested ?? {}, current ?? {})) return;
+    throw forbidden("An agent cannot change its own runtimeConfig. Ask an operator to change it.");
+  }
+
   function assertNoAgentProcessAdapterMutation(req: Request, adapterType: string, mutatesConfiguration: boolean) {
     if (req.actor.type !== "agent" || adapterType !== "process" || !mutatesConfiguration) return;
     throw forbidden("Agent keys cannot configure host-executed process adapters.");
@@ -4495,6 +4502,7 @@ export function agentRoutes(
     if (typeof rollbackConfig.budgetMonthlyCents === "number" && rollbackConfig.budgetMonthlyCents !== existing.budgetMonthlyCents) {
       assertBoard(req, agentBudgetPage(existing.id));
     }
+    if (rollbackConfig.runtimeConfig !== undefined) assertNoSelfRuntimeConfigEdit(req, existing.id, rollbackConfig.runtimeConfig, existing.runtimeConfig);
     assertProviderTraceSettingTransition(
       req,
       rollbackConfig.runtimeConfig,
@@ -5843,6 +5851,7 @@ export function agentRoutes(
         res.status(422).json({ error: "runtimeConfig must be an object" });
         return;
       }
+      assertNoSelfRuntimeConfigEdit(req, existing.id, runtimeConfig, existing.runtimeConfig);
       assertProviderTraceSettingTransition(
         req,
         runtimeConfig,
