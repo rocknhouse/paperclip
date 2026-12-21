@@ -279,6 +279,32 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     expect(response.status, JSON.stringify(response.body)).toBe(403);
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
+  it("refuses an agent changing its own runtimeConfig, through PATCH and rollback", async () => {
+    const selfId = "11111111-1111-4111-8111-111111111111";
+    mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), runtimeConfig: { heartbeat: { enabled: true } } });
+    mockAgentService.getConfigRevision.mockResolvedValue({ afterConfig: { adapterType: "claude_local", adapterConfig: {}, runtimeConfig: { heartbeat: { enabled: false } } } });
+    const app = await createApp({ type: "agent", agentId: selfId, companyId: "company-1", source: "agent_jwt" });
+    const patched = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${selfId}`).send({ runtimeConfig: { heartbeat: { enabled: false } } }));
+    expect(patched.status, JSON.stringify(patched.body)).toBe(403);
+    expect(patched.body.error).toContain("cannot change its own runtimeConfig");
+    const rolled = await requestApp(app, baseUrl => request(baseUrl).post(`/api/agents/${selfId}/config-revisions/33333333-3333-4333-8333-333333333333/rollback`).send({}));
+    expect(rolled.status, JSON.stringify(rolled.body)).toBe(403);
+    expect(rolled.body.error).toContain("cannot change its own runtimeConfig");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+    expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+  });
+  it("lets an agent resend its unchanged runtimeConfig, and a board user change it", async () => {
+    const selfId = "11111111-1111-4111-8111-111111111111";
+    const runtimeConfig = { heartbeat: { enabled: true } };
+    mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), runtimeConfig });
+    mockAgentService.update.mockImplementation(async (_id, patch) => ({ ...(await mockAgentService.getById()), ...patch }));
+    const agentApp = await createApp({ type: "agent", agentId: selfId, companyId: "company-1", source: "agent_jwt" });
+    const same = await requestApp(agentApp, baseUrl => request(baseUrl).patch(`/api/agents/${selfId}`).send({ runtimeConfig }));
+    expect(same.status, JSON.stringify(same.body)).not.toBe(403);
+    const boardApp = await createApp();
+    const changed = await requestApp(boardApp, baseUrl => request(baseUrl).patch(`/api/agents/${selfId}`).send({ runtimeConfig: { heartbeat: { enabled: false } } }));
+    expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+  });
   it.each(["create", "hire"])("refuses agent-authenticated homeMode on %s even with agent-management permission", async mode => {
     mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), permissions: { canCreateAgents: true } });
     const app = await createApp({ type: "agent", agentId: "11111111-1111-4111-8111-111111111111", companyId: "company-1", source: "agent_jwt" });
