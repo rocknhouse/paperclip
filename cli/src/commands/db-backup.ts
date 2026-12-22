@@ -1,3 +1,4 @@
+import { embeddedPostgresUrl } from "@paperclipai/db";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -29,7 +30,7 @@ function resolveConnectionString(configPath?: string): { value: string; source: 
 
   const port = config?.database.embeddedPostgresPort ?? 54329;
   return {
-    value: `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`,
+    value: embeddedPostgresUrl(port, "paperclip"),
     source: `embedded-postgres@${port}`,
   };
 }

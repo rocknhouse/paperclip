@@ -23,6 +23,7 @@
  *
  * Exits 0 on success even when nothing was healed. Idempotent.
  */
+import { embeddedPostgresUrl } from "../src/embedded-postgres-credentials.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -220,7 +221,7 @@ function readDatabaseUrlFromConfig(configPath: string): string {
     return parsed.database.connectionString;
   }
   const port = parsed.database?.embeddedPostgresPort ?? 54329;
-  return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
+  return embeddedPostgresUrl(port, "paperclip");
 }
 
 function defaultConfigPath(): string | null {

@@ -81,6 +81,7 @@
  * warning stays in Company only. Toggle with SEED_PROJECT_DECISION_OWNER and
  * SEED_BUDGET_OWNER (scott|dotta|riley|none). Riley still starts with no cards.
  */
+import { embeddedPostgresUrl } from "../packages/db/src/embedded-postgres-credentials.js";
 import { randomUUID, createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -154,7 +155,7 @@ function resolveDatabaseUrl(): string {
   if (fromEnv) return fromEnv;
   const config = loadConfig();
   if (config.databaseUrl) return config.databaseUrl;
-  return `postgres://paperclip:paperclip@127.0.0.1:${config.embeddedPostgresPort}/paperclip`;
+  return embeddedPostgresUrl(config.embeddedPostgresPort, "paperclip");
 }
 
 async function main() {
