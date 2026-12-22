@@ -1,4 +1,9 @@
 export {
+  embeddedPostgresPassword,
+  embeddedPostgresUrl,
+  EMBEDDED_POSTGRES_PASSWORD_FILE_ENV,
+} from "./embedded-postgres-credentials.js";
+export {
   createDb,
   databaseClientOptionsFromEnv,
   type DatabaseClientOptions,
