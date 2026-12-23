@@ -370,6 +370,8 @@ export function legacyIssueThreadInteractionResolverPolicyAlias(
 }
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
+/** Longest reason a reject / cancel / skip / withdraw of a thread interaction may carry. */
+export const ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH = 4000;
 export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [

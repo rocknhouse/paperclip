@@ -188,3 +188,45 @@ describe("describeInteractionResolutionFailure", () => {
     ).toBe("Agents cannot resolve this.");
   });
 });
+
+describe("validation refusals", () => {
+  const tooLongReason = new ApiError("Validation error", 400, {
+    error: "Validation error",
+    details: [{
+      origin: "string",
+      code: "too_big",
+      maximum: 4000,
+      inclusive: true,
+      path: ["reason"],
+      message: "Too big: expected string to have <=4000 characters",
+    }],
+  });
+
+  it("names the reason limit and what to do instead of inviting a retry", () => {
+    const failure = describeInteractionResolutionFailure(tooLongReason, null);
+    expect(failure.kind).toBe("invalid_input");
+    expect(failure.message).toBe(
+      "The reason is too long: the limit is 4,000 characters. Shorten it, or post the full text as a comment and give a short reason here.",
+    );
+    expect(failure.message).not.toMatch(/Try again/);
+  });
+
+  it("states other schema issues by field", () => {
+    const failure = describeInteractionResolutionFailure(
+      new ApiError("Validation error", 400, {
+        error: "Validation error",
+        details: [{ code: "invalid_type", path: ["selectedOptionIds", 0], message: "Expected string" }],
+      }),
+      null,
+    );
+    expect(failure).toMatchObject({ kind: "invalid_input", message: "selectedOptionIds.0: Expected string." });
+  });
+
+  it("keeps the old copy for a 400 without schema details", () => {
+    const failure = describeInteractionResolutionFailure(
+      new ApiError("Validation error", 400, { error: "Validation error" }),
+      null,
+    );
+    expect(failure.kind).toBe("transient");
+  });
+});

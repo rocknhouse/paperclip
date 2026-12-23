@@ -40,6 +40,7 @@ import {
   ISSUE_THREAD_INTERACTION_STATUSES,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT,
+  ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH,
   REQUEST_ITEM_VERDICTS_ITEM_LIMIT,
 } from "../constants.js";
 import { multilineTextSchema } from "./text.js";
@@ -2397,7 +2398,7 @@ export const resolveConfirmationFromCommentSchema = z.object({
   decision: z.enum(["accept", "reject"]),
   selectedOptionIds: z.array(z.string().trim().min(1).max(120))
     .max(REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT).optional(),
-  reason: z.string().trim().max(4000).optional(),
+  reason: z.string().trim().max(ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.decision === "reject" && value.selectedOptionIds !== undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["selectedOptionIds"], message: "Selections apply only to acceptance" });
@@ -2409,28 +2410,28 @@ export const resolveConfirmationFromCommentSchema = z.object({
 export type ResolveConfirmationFromComment = z.infer<typeof resolveConfirmationFromCommentSchema>;
 
 export const rejectIssueThreadInteractionSchema = z.object({
-  reason: z.string().trim().max(4000).optional(),
+  reason: z.string().trim().max(ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH).optional(),
 });
 export type RejectIssueThreadInteraction = z.infer<
   typeof rejectIssueThreadInteractionSchema
 >;
 
 export const cancelIssueThreadInteractionSchema = z.object({
-  reason: z.string().trim().max(4000).optional(),
+  reason: z.string().trim().max(ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH).optional(),
 });
 export type CancelIssueThreadInteraction = z.infer<
   typeof cancelIssueThreadInteractionSchema
 >;
 
 export const skipIssueThreadInteractionSchema = z.object({
-  reason: z.string().trim().max(4000).optional(),
+  reason: z.string().trim().max(ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH).optional(),
 });
 export type SkipIssueThreadInteraction = z.infer<
   typeof skipIssueThreadInteractionSchema
 >;
 
 export const withdrawIssueThreadInteractionSchema = z.object({
-  reason: z.string().trim().max(4000).optional(),
+  reason: z.string().trim().max(ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH).optional(),
 });
 export type WithdrawIssueThreadInteraction = z.infer<
   typeof withdrawIssueThreadInteractionSchema
