@@ -850,6 +850,48 @@ describe("IssueThreadInteractionCard", () => {
     );
   });
 
+  it("blocks a revision note longer than the server allows and says why", async () => {
+    const onRejectInteraction = vi.fn(async () => undefined);
+    const host = renderCard({
+      interaction: pendingRequestConfirmationInteraction,
+      onRejectInteraction,
+    });
+    const findButton = (label: string) => Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes(label),
+    );
+    await act(async () => {
+      findButton("Revise")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
+    const typeText = async (text: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(textarea, text);
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    await typeText("x".repeat(100));
+    expect(host.querySelector('[data-testid="reason-length-hint"]')).toBeNull();
+
+    await typeText("x".repeat(4938));
+    const hint = host.querySelector('[data-testid="reason-length-hint"]');
+    expect(hint?.textContent).toContain("4,938 / 4,000 characters");
+    expect(hint?.textContent).toContain("post the full text as a comment");
+    expect(textarea.getAttribute("aria-invalid")).toBe("true");
+    expect(findButton("Send revision")?.hasAttribute("disabled")).toBe(true);
+
+    await typeText("x".repeat(4000));
+    expect(host.querySelector('[data-testid="reason-length-hint"]')?.textContent).not.toContain("Too long");
+    expect(findButton("Send revision")?.hasAttribute("disabled")).toBe(false);
+    await act(async () => {
+      findButton("Send revision")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onRejectInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "request_confirmation" }),
+      "x".repeat(4000),
+    );
+  });
+
   it.each([
     pendingRequestConfirmationInteraction,
     pendingRequestCheckboxConfirmationInteraction,

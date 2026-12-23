@@ -44,7 +44,7 @@ const INTERACTION_SETTLED_CODES = [
   "approved_tool_managed_arguments_changed",
 ] as const;
 
-export type InteractionResolutionFailureKind = "audience_denied" | "settled" | "transient";
+export type InteractionResolutionFailureKind = "audience_denied" | "settled" | "invalid_input" | "transient";
 
 export interface InteractionResolutionFailure {
   kind: InteractionResolutionFailureKind;
@@ -86,6 +86,37 @@ function serverReason(error: unknown): string | null {
   if (!reason) return null;
   // The API writes reasons as bare clauses ("This interaction is human-only").
   return /[.!?]$/.test(reason) ? reason : `${reason}.`;
+}
+
+/**
+ * A 400 "Validation error" carries the schema issues in `details`. Sending the
+ * same input again fails the same way, so name the field and what is wrong with
+ * it instead of inviting a retry. A too-long text field also says what to do
+ * with the extra text.
+ */
+function validationFailureMessage(error: unknown): string | null {
+  if (errorStatus(error) !== 400) return null;
+  const body = record(record(error)?.body);
+  if (body?.error !== "Validation error" || !Array.isArray(body.details)) return null;
+  const sentences = body.details
+    .map((issue) => record(issue))
+    .filter((issue): issue is Record<string, unknown> => issue !== null)
+    .slice(0, 3)
+    .map((issue) => {
+      const path = Array.isArray(issue.path) ? issue.path.map(String).join(".") : "";
+      const field = path || "input";
+      const maximum = typeof issue.maximum === "number" ? issue.maximum : null;
+      const isString = issue.origin === "string" || issue.type === "string";
+      if (issue.code === "too_big" && isString && maximum !== null) {
+        const limit = maximum.toLocaleString("en-US");
+        return field === "reason"
+          ? `The reason is too long: the limit is ${limit} characters. Shorten it, or post the full text as a comment and give a short reason here.`
+          : `${field} is too long: the limit is ${limit} characters.`;
+      }
+      const detail = typeof issue.message === "string" && issue.message.trim() ? issue.message.trim() : "is not valid";
+      return `${field}: ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`;
+    });
+  return sentences.length > 0 ? sentences.join(" ") : null;
 }
 
 export function isInteractionAudienceDenial(error: unknown): boolean {
@@ -151,6 +182,11 @@ export function describeInteractionResolutionFailure(
       code,
       message: reason ?? errorCopy("interaction_settled").body,
     };
+  }
+
+  const invalidInput = validationFailureMessage(error);
+  if (invalidInput) {
+    return { kind: "invalid_input", code, message: invalidInput };
   }
 
   // An outage or gateway blip: the server's text is a status line or a raw

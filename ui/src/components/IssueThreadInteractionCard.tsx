@@ -1,5 +1,5 @@
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Agent } from "@paperclipai/shared";
+import { ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH, type Agent } from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { appTabHref } from "@/pages/apps/app-tabs";
@@ -106,6 +106,29 @@ function InteractionActionError({ message }: { message: string | null }) {
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Character count under a reason box. It appears once the text nears the
+ * server's limit and turns red past it, so an over-long reason is caught before
+ * it is sent instead of coming back as a validation error.
+ */
+function ReasonLengthHint({ length }: { length: number }) {
+  const limit = ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH;
+  if (length < limit * 0.8) return null;
+  const over = length > limit;
+  return (
+    <p
+      data-testid="reason-length-hint"
+      aria-live="polite"
+      className={cn("text-xs", over ? "text-destructive" : "text-muted-foreground")}
+    >
+      {length.toLocaleString("en-US")} / {limit.toLocaleString("en-US")} characters
+      {over
+        ? ". Too long to send: shorten it, or post the full text as a comment and give a short reason here."
+        : null}
+    </p>
   );
 }
 
@@ -1105,11 +1128,16 @@ function SuggestTasksCard({
                 placeholder="Add a short reason for rejecting this suggestion"
                 className="min-h-24 bg-background text-sm"
               />
+              <ReasonLengthHint length={rejectReason.trim().length} />
               <div className="flex justify-end">
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!onRejectInteraction || working !== null}
+                  disabled={
+                    !onRejectInteraction
+                    || working !== null
+                    || rejectReason.trim().length > ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH
+                  }
                   onClick={() => void handleReject()}
                 >
                   {working === "reject" ? (
@@ -2622,10 +2650,12 @@ function ConfirmationActionRow({
 
   const trimmed = reason.trim();
   const reasonMissing = rejectRequiresReason && trimmed.length === 0 && !extraReasonSatisfied;
+  const sentReasonLength = (composeReason ? composeReason(reason) ?? "" : trimmed).trim().length;
+  const reasonTooLong = sentReasonLength > ISSUE_THREAD_INTERACTION_REASON_MAX_LENGTH;
 
   function submitRevision() {
     setAttempted(true);
-    if (!canReject || reasonMissing) return;
+    if (!canReject || reasonMissing || reasonTooLong) return;
     onReject(composeReason ? composeReason(reason) : trimmed || undefined);
   }
 
@@ -2706,16 +2736,17 @@ function ConfirmationActionRow({
             value={reason}
             onChange={(event) => setReason(event.target.value)}
             placeholder={reasonPlaceholder}
-            aria-invalid={attempted && reasonMissing}
+            aria-invalid={(attempted && reasonMissing) || reasonTooLong}
             className={cn(
               "min-h-24 text-sm",
               compact ? "bg-card" : "bg-background",
-              attempted && reasonMissing && "border-rose-500 focus-visible:ring-rose-500/25",
+              ((attempted && reasonMissing) || reasonTooLong) && "border-rose-500 focus-visible:ring-rose-500/25",
             )}
           />
           {attempted && reasonMissing ? (
             <p className="text-xs text-destructive">Add a note describing the changes you want.</p>
           ) : null}
+          <ReasonLengthHint length={sentReasonLength} />
           {revisePanelChildren}
           <DecisionCardFooter leading={footerSlot}>
             <div className="flex flex-wrap justify-end gap-2">
@@ -2736,7 +2767,7 @@ function ConfirmationActionRow({
               <Button
                 size="sm"
                 variant={compact ? "default" : "outline"}
-                disabled={!canReject || working !== null}
+                disabled={!canReject || working !== null || reasonTooLong}
                 onClick={submitRevision}
               >
                 {working === "reject" ? (
