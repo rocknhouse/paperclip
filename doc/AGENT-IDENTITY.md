@@ -43,6 +43,10 @@ compatibility includes the public key ID, so an older warm process is replaced
 before its next turn. Private values are excluded from invocation metadata and
 execution configuration; output and failure diagnostics redact known private
 material. The run-log redactor handles split stdout/stderr chunks independently.
+The run token the adapter exports as `PAPERCLIP_API_KEY` is masked the same way.
+For the private key's PEM body and the run token, every 8-character run is also
+masked, so a copy that `fold`, `sed`, `cut` or a line-by-line print re-wraps or cuts
+is hidden; only fragments shorter than 8 characters can remain after a deliberate split.
 Native output deltas also buffer potential key fragments before persistence.
 Raw provider trace contents are suppressed for identity-enabled runs; trace
 routing, timing, and interpretation metadata remain available.

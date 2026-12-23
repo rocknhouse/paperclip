@@ -12,6 +12,21 @@ export function secretEnvironmentValues(env: unknown, secretKeys: Iterable<strin
   return [...new Set([...secretKeys].map(key => record[key]).filter((value): value is string => typeof value === "string" && value.length > 0))];
 }
 
+/**
+ * Reformatting tools (`fold`, `sed`, `cut`, `tr`, a PEM printed line by line)
+ * can split or re-wrap a value so no whole form survives. Every run of
+ * MIN_SECRET_OUTPUT_VALUE_LENGTH characters of the value is therefore also
+ * masked; only fragments shorter than that can remain after a deliberate split.
+ */
+export function secretFragmentForms(secret: string): string[] {
+  const text = secret.replace(/\s+/g, "");
+  const size = MIN_SECRET_OUTPUT_VALUE_LENGTH;
+  if (text.length < size) return [];
+  const forms = new Set<string>([text]);
+  for (let index = 0; index + size <= text.length; index++) forms.add(text.slice(index, index + size));
+  return [...forms];
+}
+
 export function secretOutputForms(secrets: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const value of secrets) {
@@ -53,11 +68,16 @@ function redactOutputSecretValues<T>(input: T, values: readonly string[], key?: 
 /** Keep private material in memory only; do not copy it into run snapshots. */
 export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: readonly string[] = [],
   options: { maskResumedSuffixes?: boolean } = {}) {
+  const privateKeyBody = privateKeyPem
+    ? privateKeyPem.split(/\r?\n/).filter(line => line.trim() && !line.startsWith("-----")).join("").replace(/\s+/g, "")
+    : "";
   const values = privateKeyPem ? [...new Set([
     privateKeyPem,
     privateKeyPem.trim(),
     JSON.stringify(privateKeyPem).slice(1, -1),
+    JSON.stringify(JSON.stringify(privateKeyPem).slice(1, -1)).slice(1, -1),
     ...privateKeyPem.split(/\r?\n/).filter(line => line && !line.startsWith("-----")),
+    ...(privateKeyPem.includes("-----BEGIN") ? secretFragmentForms(privateKeyBody) : []),
   ])].sort((a, b) => b.length - a.length) : [];
   const secretSources: string[] = [];
   const secretValues: string[] = [];
@@ -74,6 +94,18 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     addSecretValues(secrets: readonly string[]) {
       secretSources.splice(0, secretSources.length, ...new Set([...secretSources, ...secrets.filter(Boolean)]));
       secretValues.splice(0, secretValues.length, ...secretOutputForms(secretSources));
+    },
+    /**
+     * Credentials the agent can read from its own environment (the run token).
+     * Masked whole, JSON-escaped and as 8-character fragments, so a copy that
+     * a tool re-wraps or cuts is still hidden.
+     */
+    addEnvironmentCredentials(credentials: readonly (string | null | undefined)[]) {
+      const present = credentials.filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+      redactor.addSecretValues(present);
+      const forms = present.flatMap(value => secretFragmentForms(value));
+      values.splice(0, values.length, ...new Set([...values, ...forms]));
+      values.sort((a, b) => b.length - a.length);
     },
     redact<T>(value: T, key?: string): T {
       return redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key);

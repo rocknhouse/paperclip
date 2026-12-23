@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createAgentIdentityRedactor, secretEnvironmentValues, secretOutputForms } from "./agent-identity-redaction.js";
 
@@ -134,5 +135,76 @@ describe("agent output redactor with secret values", () => {
     redactor.addSecretValues(["sk_test_rotated_value", "sk_test_original_value"]);
     expect(redactor.secretSources).toEqual(["sk_test_original_value", "sk_test_rotated_value"]);
     expect(redactor.redact("a=sk_test_original_value b=sk_test_rotated_value")).toBe(`a=${REDACTED} b=${REDACTED}`);
+  });
+});
+
+describe("run log redaction of the agent key and the run token (RNH-3621)", () => {
+  // Synthetic values only: a throwaway Ed25519 pair and a made-up token.
+  const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+  const body = pem.split("\n").filter(line => line && !line.startsWith("-----")).join("");
+  const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMtYWdlbnQifQ.c3ludGhldGljLXNpZ25hdHVyZS12YWx1ZQ";
+  const leaks = (output: string, secret: string) => {
+    for (let index = 0; index + 8 <= secret.length; index++) {
+      if (output.includes(secret.slice(index, index + 8))) return true;
+    }
+    return false;
+  };
+  const make = () => {
+    const redactor = createAgentIdentityRedactor(pem);
+    redactor.addEnvironmentCredentials([token]);
+    return redactor;
+  };
+
+  it("masks env, printenv and a grep/sed pipe that prints the PEM and the token", () => {
+    const printed = [
+      `PAPERCLIP_AGENT_PRIVATE_KEY=${pem}PAPERCLIP_API_KEY=${token}\n`,
+      `PAPERCLIP_AGENT_PRIVATE_KEY=${pem.replace(/\n/g, " ")}\n`,
+      `${pem.split("\n").join("\r\n")}`,
+      JSON.stringify({ type: "user", tool_result: `PAPERCLIP_AGENT_PRIVATE_KEY=${pem}PAPERCLIP_API_KEY=${token}` }) + "\n",
+      JSON.stringify({ line: JSON.stringify({ stdout: pem + token }) }) + "\n",
+    ];
+    for (const text of printed) {
+      const output = streamed(make(), [text]);
+      expect(leaks(output, body)).toBe(false);
+      expect(leaks(output, token)).toBe(false);
+    }
+  });
+
+  it("masks a PEM printed line by line, with the body joined or re-wrapped", () => {
+    for (const text of [
+      pem.split("\n").map(line => `${line}\n`).join(""),
+      `KEY=${body}\n`,
+      body.replace(/(.{20})/g, "$1\n"),
+      body.replace(/(.{13})/g, "$1 | "),
+      `${body.slice(0, 30)}...${body.slice(30)}`,
+    ]) {
+      expect(leaks(streamed(make(), [text]), body)).toBe(false);
+    }
+  });
+
+  it("masks a re-wrapped or cut run token", () => {
+    for (const text of [`T=${token}`, token.replace(/(.{16})/g, "$1\n"), `${token.slice(0, 40)}…${token.slice(40)}`]) {
+      expect(leaks(streamed(make(), [text]), token)).toBe(false);
+    }
+  });
+
+  it("masks both values at every chunk boundary", () => {
+    const text = `A=1\nPAPERCLIP_AGENT_PRIVATE_KEY=${pem}PAPERCLIP_API_KEY=${token}\nB=2\n`;
+    for (let split = 1; split < text.length; split += 3) {
+      const output = streamed(make(), [text.slice(0, split), text.slice(split)]);
+      expect(leaks(output, body)).toBe(false);
+      expect(leaks(output, token)).toBe(false);
+      expect(output).toContain("A=1\n");
+      expect(output).toContain("B=2\n");
+    }
+  });
+
+  it("masks both values in redacted events and ignores a missing token", () => {
+    const redactor = make();
+    const event = redactor.redact({ message: `key ${pem} token ${token}`, nested: [{ env: { PAPERCLIP_API_KEY: token } }] });
+    expect(JSON.stringify(event)).not.toContain(token);
+    expect(leaks(JSON.stringify(event), body)).toBe(false);
+    expect(() => redactor.addEnvironmentCredentials([null, undefined, ""])).not.toThrow();
+    expect(redactor.redact("plain output")).toBe("plain output");
   });
 });
