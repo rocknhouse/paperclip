@@ -287,6 +287,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           localAgentJwtScope,
         )
       : null;
+  // The adapter exports this token as PAPERCLIP_API_KEY; keep it out of run logs.
+  identityRedactor.addEnvironmentCredentials([authToken]);
   if (
     nativeRuntimeResolution.kind === "legacy" &&
     adapter.supportsLocalAgentJwt &&
