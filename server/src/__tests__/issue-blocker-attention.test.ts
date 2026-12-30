@@ -794,6 +794,154 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  // A subtask that waits for its own parent closes a loop in the walk, because
+  // the walk also follows a parent to its open subtasks. The loop is no blocker.
+  async function parentWithWaitingSubtask(prefix: string) {
+    const { companyId, agentId } = await createCompany(prefix);
+    const parentId = await insertIssue({
+      companyId,
+      identifier: `${prefix}-1`,
+      title: "Parent",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const followUpId = await insertIssue({
+      companyId,
+      identifier: `${prefix}-2`,
+      title: "Follow-up that waits for its parent",
+      status: "blocked",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: parentId, blockedIssueId: followUpId });
+    const attentionById = async () =>
+      new Map((await svc.list(companyId, { status: "blocked" })).map((issue) => [issue.id, issue.blockerAttention]));
+    return { companyId, agentId, parentId, followUpId, attentionById };
+  }
+
+  it("names the running blocker, not the task itself, when a subtask waits for its own parent", async () => {
+    const { companyId, agentId, parentId, followUpId, attentionById } = await parentWithWaitingSubtask("PBL");
+    const fixId = await insertIssue({
+      companyId,
+      identifier: "PBL-3",
+      title: "Running fix",
+      status: "in_progress",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: fixId, blockedIssueId: parentId });
+    await activeRun({ companyId, agentId, issueId: fixId });
+
+    const attention = await attentionById();
+
+    expect(attention.get(followUpId)).toMatchObject({
+      state: "covered",
+      reason: "active_dependency",
+      unresolvedBlockerCount: 1,
+      attentionBlockerCount: 0,
+      blockingTreeLive: true,
+      directBlockerIssueId: parentId,
+      terminalBlockerIssueId: fixId,
+    });
+    expect(attention.get(parentId)).toMatchObject({
+      state: "covered",
+      reason: "active_child",
+      unresolvedBlockerCount: 1,
+      attentionBlockerCount: 0,
+      blockingTreeLive: true,
+      directBlockerIssueId: fixId,
+      terminalBlockerIssueId: fixId,
+    });
+  });
+
+  it("still flags an idle blocker next to a subtask that waits for its own parent", async () => {
+    const { companyId, agentId, parentId, followUpId, attentionById } = await parentWithWaitingSubtask("PBN");
+    const idleId = await insertIssue({
+      companyId,
+      identifier: "PBN-3",
+      title: "Idle fix",
+      status: "todo",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: idleId, blockedIssueId: parentId });
+
+    const attention = await attentionById();
+
+    for (const id of [followUpId, parentId]) {
+      expect(attention.get(id)).toMatchObject({
+        state: "needs_attention",
+        unresolvedBlockerCount: 1,
+        attentionBlockerCount: 1,
+        terminalBlockerIssueId: idleId,
+      });
+    }
+  });
+
+  it("ignores a subtask that waits for its parent through another task", async () => {
+    const { companyId, agentId, parentId, followUpId, attentionById } = await parentWithWaitingSubtask("PBM");
+    const laterId = await insertIssue({
+      companyId,
+      identifier: "PBM-3",
+      title: "Later subtask that waits for the follow-up",
+      status: "blocked",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: followUpId, blockedIssueId: laterId });
+    const fixId = await insertIssue({
+      companyId,
+      identifier: "PBM-4",
+      title: "Running fix",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: fixId, blockedIssueId: parentId });
+    await activeRun({ companyId, agentId, issueId: fixId });
+
+    const attention = await attentionById();
+
+    for (const [id, directId] of [[parentId, fixId], [followUpId, parentId], [laterId, followUpId]]) {
+      expect(attention.get(id!)).toMatchObject({
+        state: "covered",
+        unresolvedBlockerCount: 1,
+        attentionBlockerCount: 0,
+        directBlockerIssueId: directId,
+        terminalBlockerIssueId: fixId,
+      });
+    }
+  });
+
+  it("flags the parent when nothing but its own waiting subtask is left", async () => {
+    const { companyId, parentId, followUpId, attentionById } = await parentWithWaitingSubtask("PBO");
+    const outsideId = await insertIssue({
+      companyId,
+      identifier: "PBO-3",
+      title: "Outside task that waits for the parent",
+      status: "blocked",
+    });
+    await block({ companyId, blockerIssueId: parentId, blockedIssueId: outsideId });
+
+    const attention = await attentionById();
+
+    for (const id of [followUpId, outsideId]) {
+      expect(attention.get(id)).toMatchObject({
+        state: "needs_attention",
+        attentionBlockerCount: 1,
+        directBlockerIssueId: parentId,
+        terminalBlockerIssueId: parentId,
+      });
+    }
+    // The same answer as for a blocked task with no blocker at all.
+    expect(attention.get(parentId)).toMatchObject({
+      state: "needs_attention",
+      unresolvedBlockerCount: 0,
+      directBlockerIssueId: null,
+      terminalBlockerIssueId: parentId,
+      terminalBlocker: null,
+    });
+  });
+
   it("prefers needs_attention over stalled when the chain also has a hard attention case", async () => {
     const { companyId, agentId } = await createCompany("PBQ");
     const parentId = await insertIssue({ companyId, identifier: "PBQ-1", title: "Parent", status: "blocked" });
