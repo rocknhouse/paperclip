@@ -3552,6 +3552,8 @@ export type IssueBlockerAttentionRoot = Pick<IssueRow, keyof typeof blockerAtten
 type IssueBlockerAttentionEdge = {
   issueId: string;
   blockerIssueId: string;
+  /** The blocker is only an open subtask; no explicit "blocks" relation exists. */
+  subtaskOnly?: boolean;
 };
 type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
   executionWorkspaceId?: string | null;
@@ -4127,7 +4129,12 @@ async function readIssueBlockerAttentionBatch(
           row.status !== "done" ||
           pendingFinalizeBlockerIssueIds.has(row.blockerIssueId),
       );
-      for (const row of [...unresolvedExplicitBlockerRows, ...childRows]) {
+      // Explicit rows come first: an explicit blocker that is also a subtask stays explicit.
+      const edgeRows = [
+        ...unresolvedExplicitBlockerRows.map((row) => ({ row, subtaskOnly: false })),
+        ...childRows.map((row) => ({ row, subtaskOnly: true })),
+      ];
+      for (const { row, subtaskOnly } of edgeRows) {
         if (!row.issueId) continue;
         observedNodes.set(row.blockerIssueId, row);
         const observed = observedChildrenByParent.get(row.issueId) ?? new Set<string>();
@@ -4144,7 +4151,7 @@ async function readIssueBlockerAttentionBatch(
         const edges = edgesByIssueId.get(row.issueId) ?? [];
         if (edges.some(edge => edge.blockerIssueId === row.blockerIssueId)) continue;
         if (edgeCount >= BLOCKER_ATTENTION_MAX_NODES * 2) { complete = false; continue; }
-        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, subtaskOnly });
         edgesByIssueId.set(row.issueId, edges);
         edgeCount++;
       }
@@ -4486,7 +4493,24 @@ async function readIssueBlockerAttentionBatch(
     sampleBlockerIdentifier: string | null;
     sampleStalledBlockerIdentifier: string | null;
     terminalBlockerIssueId?: string | null;
+    /**
+     * The issues already in the walk that the paths below this one loop back
+     * to. Kept with whichever result is chosen, so every step above sees it.
+     */
+    loopsBackTo?: ReadonlySet<string>;
   };
+  // The walk follows explicit blockers and open subtasks. A subtask that waits
+  // for its own parent (or for an issue above it) closes a loop. That subtask
+  // does not block the parent, so ignore the parent-to-subtask step. `walk` is
+  // the parent and every issue above it. A loop that closes below the subtask
+  // is a real deadlock and still counts. Explicit blockers always count.
+  const isWaitingSubtask = (
+    edge: IssueBlockerAttentionEdge,
+    result: PathClassification,
+    walk: ReadonlySet<string>,
+  ) =>
+    Boolean(edge.subtaskOnly) &&
+    [...result.loopsBackTo ?? []].some((issueId) => walk.has(issueId));
   const classifyPath = (
     nodeId: string,
     seen: Set<string>,
@@ -4499,6 +4523,7 @@ async function readIssueBlockerAttentionBatch(
         stalled: false,
         sampleBlockerIdentifier: sample,
         sampleStalledBlockerIdentifier: null,
+        ...(truncated ? {} : { loopsBackTo: new Set([nodeId]) }),
       };
     }
     const node = nodesById.get(nodeId);
@@ -4591,12 +4616,17 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
-    if (downstream.length > 0) {
-      const nextSeen = new Set(seen);
-      nextSeen.add(nodeId);
-      const classified = downstream.map((edge) =>
-        classifyPath(edge.blockerIssueId, nextSeen, truncated),
-      );
+    const nextSeen = new Set(seen);
+    nextSeen.add(nodeId);
+    const classified = downstream
+      .map((edge) => ({ edge, result: classifyPath(edge.blockerIssueId, nextSeen, truncated) }))
+      .filter(({ edge, result }) => !isWaitingSubtask(edge, result, nextSeen))
+      .map(({ result }) => result);
+    if (classified.length > 0) {
+      // A path that loops back is weighed like any other blocker below: it has
+      // no terminal blocker, so a blocker that has one is named first.
+      const loopTargets = classified.flatMap((result) => [...result.loopsBackTo ?? []]);
+      const loopsBackTo = loopTargets.length > 0 ? { loopsBackTo: new Set(loopTargets) } : {};
       const stalledChild = classified.find(
         (result) => result.stalled || result.sampleStalledBlockerIdentifier,
       );
@@ -4614,6 +4644,7 @@ async function readIssueBlockerAttentionBatch(
           sampleBlockerIdentifier: hardAttention.sampleBlockerIdentifier,
           sampleStalledBlockerIdentifier: sampleStalled,
           terminalBlockerIssueId: hardAttention.terminalBlockerIssueId ?? null,
+          ...loopsBackTo,
         };
       }
       const stalledEntry = classified.find((result) => result.stalled);
@@ -4624,6 +4655,7 @@ async function readIssueBlockerAttentionBatch(
           sampleBlockerIdentifier: stalledEntry.sampleBlockerIdentifier,
           sampleStalledBlockerIdentifier: sampleStalled,
           terminalBlockerIssueId: stalledEntry.terminalBlockerIssueId ?? null,
+          ...loopsBackTo,
         };
       }
       return {
@@ -4632,6 +4664,7 @@ async function readIssueBlockerAttentionBatch(
         sampleBlockerIdentifier:
           classified[0]?.sampleBlockerIdentifier ?? nodeSample,
         sampleStalledBlockerIdentifier: null,
+        ...loopsBackTo,
       };
     }
 
@@ -4700,13 +4733,20 @@ async function readIssueBlockerAttentionBatch(
 
   for (const root of roots) {
     const traversal = traversals.get(root.id)!;
-    const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      return (
-        blocker?.status !== "done" ||
-        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      );
-    });
+    const classified = (edgesByIssueId.get(root.id) ?? [])
+      .filter((edge) => {
+        const blocker = nodesById.get(edge.blockerIssueId);
+        return (
+          blocker?.status !== "done" ||
+          pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
+        );
+      })
+      .map((edge) => ({
+        edge,
+        result: classifyPath(edge.blockerIssueId, new Set([root.id]), traversal.truncated),
+      }))
+      .filter(({ edge, result }) => !isWaitingSubtask(edge, result, new Set([root.id])));
+    const topLevelEdges = classified.map(({ edge }) => edge);
     if (topLevelEdges.length === 0) {
       if (activeIssueIds.has(root.id)) {
         attentionMap.set(
@@ -4720,16 +4760,13 @@ async function readIssueBlockerAttentionBatch(
         createIssueBlockerAttention({
           state: "needs_attention",
           reason: "attention_required",
+          blockingTreeLive: observedChildHasLiveWork(root.id),
           terminalBlockerIssueId: root.id,
         }),
       );
       continue;
     }
 
-    const classified = topLevelEdges.map((edge) => ({
-      edge,
-      result: classifyPath(edge.blockerIssueId, new Set([root.id]), traversal.truncated),
-    }));
     const coveredBlockerCount = classified.filter(
       (entry) => entry.result.covered,
     ).length;
