@@ -4493,15 +4493,24 @@ async function readIssueBlockerAttentionBatch(
     sampleBlockerIdentifier: string | null;
     sampleStalledBlockerIdentifier: string | null;
     terminalBlockerIssueId?: string | null;
-    /** The path waits for an issue that the walk is already in. */
-    waitsForAncestor?: boolean;
+    /**
+     * The issues already in the walk that the paths below this one loop back
+     * to. Kept with whichever result is chosen, so every step above sees it.
+     */
+    loopsBackTo?: ReadonlySet<string>;
   };
   // The walk follows explicit blockers and open subtasks. A subtask that waits
   // for its own parent (or for an issue above it) closes a loop. That subtask
-  // does not block the parent, so ignore the parent-to-subtask step. Explicit
-  // blockers always count.
-  const isWaitingSubtask = (edge: IssueBlockerAttentionEdge, result: PathClassification) =>
-    Boolean(edge.subtaskOnly && result.waitsForAncestor);
+  // does not block the parent, so ignore the parent-to-subtask step. `walk` is
+  // the parent and every issue above it. A loop that closes below the subtask
+  // is a real deadlock and still counts. Explicit blockers always count.
+  const isWaitingSubtask = (
+    edge: IssueBlockerAttentionEdge,
+    result: PathClassification,
+    walk: ReadonlySet<string>,
+  ) =>
+    Boolean(edge.subtaskOnly) &&
+    [...result.loopsBackTo ?? []].some((issueId) => walk.has(issueId));
   const classifyPath = (
     nodeId: string,
     seen: Set<string>,
@@ -4514,7 +4523,7 @@ async function readIssueBlockerAttentionBatch(
         stalled: false,
         sampleBlockerIdentifier: sample,
         sampleStalledBlockerIdentifier: null,
-        waitsForAncestor: !truncated,
+        ...(truncated ? {} : { loopsBackTo: new Set([nodeId]) }),
       };
     }
     const node = nodesById.get(nodeId);
@@ -4611,11 +4620,13 @@ async function readIssueBlockerAttentionBatch(
     nextSeen.add(nodeId);
     const classified = downstream
       .map((edge) => ({ edge, result: classifyPath(edge.blockerIssueId, nextSeen, truncated) }))
-      .filter(({ edge, result }) => !isWaitingSubtask(edge, result))
+      .filter(({ edge, result }) => !isWaitingSubtask(edge, result, nextSeen))
       .map(({ result }) => result);
-    const ancestorWait = classified.find((result) => result.waitsForAncestor);
-    if (ancestorWait) return ancestorWait;
     if (classified.length > 0) {
+      // A path that loops back is weighed like any other blocker below: it has
+      // no terminal blocker, so a blocker that has one is named first.
+      const loopTargets = classified.flatMap((result) => [...result.loopsBackTo ?? []]);
+      const loopsBackTo = loopTargets.length > 0 ? { loopsBackTo: new Set(loopTargets) } : {};
       const stalledChild = classified.find(
         (result) => result.stalled || result.sampleStalledBlockerIdentifier,
       );
@@ -4633,6 +4644,7 @@ async function readIssueBlockerAttentionBatch(
           sampleBlockerIdentifier: hardAttention.sampleBlockerIdentifier,
           sampleStalledBlockerIdentifier: sampleStalled,
           terminalBlockerIssueId: hardAttention.terminalBlockerIssueId ?? null,
+          ...loopsBackTo,
         };
       }
       const stalledEntry = classified.find((result) => result.stalled);
@@ -4643,6 +4655,7 @@ async function readIssueBlockerAttentionBatch(
           sampleBlockerIdentifier: stalledEntry.sampleBlockerIdentifier,
           sampleStalledBlockerIdentifier: sampleStalled,
           terminalBlockerIssueId: stalledEntry.terminalBlockerIssueId ?? null,
+          ...loopsBackTo,
         };
       }
       return {
@@ -4651,6 +4664,7 @@ async function readIssueBlockerAttentionBatch(
         sampleBlockerIdentifier:
           classified[0]?.sampleBlockerIdentifier ?? nodeSample,
         sampleStalledBlockerIdentifier: null,
+        ...loopsBackTo,
       };
     }
 
@@ -4731,7 +4745,7 @@ async function readIssueBlockerAttentionBatch(
         edge,
         result: classifyPath(edge.blockerIssueId, new Set([root.id]), traversal.truncated),
       }))
-      .filter(({ edge, result }) => !isWaitingSubtask(edge, result));
+      .filter(({ edge, result }) => !isWaitingSubtask(edge, result, new Set([root.id])));
     const topLevelEdges = classified.map(({ edge }) => edge);
     if (topLevelEdges.length === 0) {
       if (activeIssueIds.has(root.id)) {
