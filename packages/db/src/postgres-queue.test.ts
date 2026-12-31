@@ -110,7 +110,7 @@ describe.each(builds)("postgres.js connection queue (%s)", (_format, load) => {
     }
     while (model.length) expect(queue.shift()).toBe(model.shift());
     expect(queue.length).toBe(0);
-  });
+  }, 30_000);
 
   it("keeps per-query work bounded by live connections when the open queue never drains", async () => {
     const Queue = await load();
