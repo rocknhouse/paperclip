@@ -89,6 +89,19 @@ async function fixture(provider: "anthropic" | "openai", method: "api_key" | "su
   return { app, companyId, agentId, userId, binding, adapterType, account, runId: run!.id };
 }
 
+/** The same routes, called by the owner. An agent cannot change its own runtimeConfig, so those tests need an operator. */
+function operatorApp(f: Awaited<ReturnType<typeof fixture>>) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", userId: f.userId, companyIds: [f.companyId], source: "session" };
+    next();
+  });
+  app.use("/api", agentRoutes(db));
+  app.use(errorHandler);
+  return app;
+}
+
 function hired(response: request.Response) {
   expect(response.status, JSON.stringify(response.body)).toBe(201);
   return response.body.agent ?? response.body;
@@ -207,7 +220,7 @@ describe("agent-created hires use managed AI connections", () => {
     const p = await poolFixture(f);
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user", principalId: f.userId, permissionKey: "agents:configure" });
     await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.account.connectionId));
-    const response = await request(f.app).patch(`/api/agents/${f.agentId}`).send({ runtimeConfig: { aiConnection: p.binding } });
+    const response = await request(operatorApp(f)).patch(`/api/agents/${f.agentId}`).send({ runtimeConfig: { aiConnection: p.binding } });
     expect(response.status, JSON.stringify(response.body)).toBe(422);
     expect(response.body.details).toMatchObject({ code: "ai_connection_pool_no_eligible_member" });
     const [saved] = await db.select().from(agents).where(eq(agents.id, f.agentId));
@@ -232,14 +245,7 @@ describe("agent-created hires use managed AI connections", () => {
       runtimeConfig: { aiConnection: binding },
     }).where(eq(agents.id, f.agentId));
     const [before] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.actor = { type: "board", userId: f.userId, companyIds: [f.companyId], source: "session" };
-      next();
-    });
-    app.use("/api", agentRoutes(db));
-    app.use(errorHandler);
+    const app = operatorApp(f);
     const original = getServerAdapter(adapterType);
     const probe = vi.fn(async () => { throw new Error("The runtime is unavailable; unrelated edits must still save"); });
     registerServerAdapter({ ...original, testEnvironment: probe });
@@ -279,7 +285,7 @@ describe("agent-created hires use managed AI connections", () => {
         : selection === "connection" ? { runtimeConfig: { aiConnection: { ...f.binding, mode: "delegated", ...f.account } } }
         : { adapterConfig: { [selection]: selection === "model" ? "changed-model" : "cli" } };
     try {
-      const response = await request(f.app).patch(`/api/agents/${f.agentId}`).send(patch);
+      const response = await request(selection === "connection" ? operatorApp(f) : f.app).patch(`/api/agents/${f.agentId}`).send(patch);
       expect(response.status, JSON.stringify(response.body)).toBe(legacy ? 422 : 200);
       expect(probe).toHaveBeenCalledTimes(legacy ? 1 : 0);
       const [saved] = await db.select().from(agents).where(eq(agents.id, f.agentId));
