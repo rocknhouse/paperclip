@@ -23,8 +23,9 @@ async function fixture(failure: "none" | "read" | "mutation" | "full_db" | "walk
   vi.stubEnv("PAPERCLIP_HOME", path.join(temp, "home"));
   const root = path.join(temp, "root");
   await fs.mkdir(root);
+  // Explicit mode: under umask 002 the files would be group-writable, which an ordinary export strips.
   for (let index = 0; index < 32; index++) {
-    await fs.writeFile(path.join(root, `${failure === "full_db" ? "x".repeat(200) : ""}file-${String(index).padStart(2, "0")}`), Buffer.alloc(64 * 1024, index));
+    await fs.writeFile(path.join(root, `${failure === "full_db" ? "x".repeat(200) : ""}file-${String(index).padStart(2, "0")}`), Buffer.alloc(64 * 1024, index), { mode: 0o644 });
   }
   const baseline = await captureDirectorySnapshot(root, { diskBacked: true, exclude: [] });
   snapshots.push(baseline);
