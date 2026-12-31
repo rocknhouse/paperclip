@@ -4,11 +4,19 @@ import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from "node:fs/promi
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { githubBrokerEnvironment, githubLauncherSource } from "./github-launcher.js";
 const exec = promisify(execFile);
 const cleanups: Array<() => Promise<unknown>> = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+// An agent run sets PAPERCLIP_* itself (its API key, for example), and the launcher
+// reads them. Each test starts without them and sets the ones it needs.
+beforeEach(() => {
+  for (const key of Object.keys(process.env)) if (key.startsWith("PAPERCLIP_")) vi.stubEnv(key, undefined);
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
 
 describe("managed GitHub launchers", () => {
 
