@@ -124,11 +124,17 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection connection reuse"
   it("discards a connection whose socket broke during the action", async () => {
     const db = owner();
     let broken: Session | undefined;
+    let brokenClient: Db | undefined;
     await expect(withDedicatedDbConnection(db, async dedicated => {
+      brokenClient = dedicated;
       broken = await session(dedicated);
       await dedicated.execute(sql`select pg_terminate_backend(pg_backend_pid())`);
     })).rejects.toThrow();
-    const next = await withDedicatedDbConnection(db, session);
+    const next = await withDedicatedDbConnection(db, async dedicated => {
+      // A kept client reconnects and gets a new pid too, so compare the client itself.
+      expect(dedicated).not.toBe(brokenClient);
+      return session(dedicated);
+    });
     expect(next.pid).not.toBe(broken!.pid);
   });
 
