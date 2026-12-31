@@ -969,6 +969,124 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     return { companyId, parentId, runningId, blockedIssue, attentionById };
   }
 
+  // Grandparent > (levels between) > parent > subtask, and the subtask waits
+  // for the grandparent. From the parent, the walk meets the grandparent only
+  // below the subtask, so it has to know the task tree to see the loop.
+  async function subtaskWaitingForGrandparent(prefix: string, input: { levelsBetween?: number; grandparentStatus?: string } = {}) {
+    const { companyId, agentId } = await createCompany(prefix);
+    let nextNumber = 1;
+    const add = (title: string, status: string, parentId: string | null = null) =>
+      insertIssue({
+        companyId,
+        identifier: `${prefix}-${nextNumber++}`,
+        title,
+        status,
+        parentId,
+        assigneeAgentId: agentId,
+      });
+    const grandparentId = await add("Grandparent", input.grandparentStatus ?? "blocked");
+    let aboveId = grandparentId;
+    for (let level = 0; level < (input.levelsBetween ?? 0); level++) aboveId = await add("Level between", "blocked", aboveId);
+    const parentId = await add("Parent", "blocked", aboveId);
+    const subtaskId = await add("Subtask that waits for the grandparent", "blocked", parentId);
+    await block({ companyId, blockerIssueId: grandparentId, blockedIssueId: subtaskId });
+    const blockParentBy = async (status: string) => {
+      const blockerId = await add("Blocker of the parent", status);
+      await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+      if (status === "in_progress") await activeRun({ companyId, agentId, issueId: blockerId });
+      return blockerId;
+    };
+    const attentionById = async () =>
+      new Map((await svc.list(companyId, { status: "blocked" })).map((issue) => [issue.id, issue.blockerAttention]));
+    return { companyId, agentId, grandparentId, parentId, subtaskId, blockParentBy, attentionById };
+  }
+
+  it.each([
+    { name: "the grandparent", prefix: "PCG", levelsBetween: 0 },
+    { name: "a task further up", prefix: "PCH", levelsBetween: 2 },
+  ])("names the running blocker when a subtask waits for $name", async ({ prefix, levelsBetween }) => {
+    const { grandparentId, parentId, subtaskId, blockParentBy, attentionById } = await subtaskWaitingForGrandparent(prefix, { levelsBetween });
+    const runningId = await blockParentBy("in_progress");
+
+    const attention = await attentionById();
+
+    for (const id of [grandparentId, parentId, subtaskId]) {
+      expect(attention.get(id)).toMatchObject({
+        state: "covered",
+        unresolvedBlockerCount: 1,
+        attentionBlockerCount: 0,
+        terminalBlockerIssueId: runningId,
+      });
+    }
+    expect(attention.get(parentId)).toMatchObject({ directBlockerIssueId: runningId });
+  });
+
+  it("does not name a stalled grandparent review as the parent's blocker when a subtask waits for it", async () => {
+    const { parentId, blockParentBy, attentionById } = await subtaskWaitingForGrandparent("PCR", { grandparentStatus: "in_review" });
+    const runningId = await blockParentBy("in_progress");
+
+    expect((await attentionById()).get(parentId)).toMatchObject({
+      state: "covered",
+      unresolvedBlockerCount: 1,
+      terminalBlockerIssueId: runningId,
+    });
+  });
+
+  it("still names an idle blocker when a subtask waits for the grandparent", async () => {
+    const { grandparentId, parentId, subtaskId, blockParentBy, attentionById } = await subtaskWaitingForGrandparent("PCI");
+    const idleId = await blockParentBy("todo");
+
+    const attention = await attentionById();
+
+    for (const id of [grandparentId, parentId, subtaskId]) {
+      expect(attention.get(id)).toMatchObject({
+        state: "needs_attention",
+        attentionBlockerCount: 1,
+        terminalBlockerIssueId: idleId,
+      });
+    }
+  });
+
+  it("flags the parent, not the grandparent, when only the waiting subtask is left", async () => {
+    const { grandparentId, parentId, subtaskId, attentionById } = await subtaskWaitingForGrandparent("PCO");
+
+    const attention = await attentionById();
+
+    for (const id of [grandparentId, subtaskId]) {
+      expect(attention.get(id)).toMatchObject({ state: "needs_attention", terminalBlockerIssueId: parentId });
+    }
+    expect(attention.get(parentId)).toMatchObject({
+      state: "needs_attention",
+      unresolvedBlockerCount: 0,
+      directBlockerIssueId: null,
+      terminalBlockerIssueId: parentId,
+      terminalBlocker: null,
+    });
+  });
+
+  it("still flags a parent whose subtask waits for an idle task beside the parent", async () => {
+    const { companyId, agentId, grandparentId, parentId, subtaskId, blockParentBy, attentionById } = await subtaskWaitingForGrandparent("PCS");
+    await blockParentBy("in_progress");
+    await db.delete(issueRelations).where(eq(issueRelations.relatedIssueId, subtaskId));
+    const besideId = await insertIssue({
+      companyId,
+      identifier: "PCS-9",
+      title: "Idle task beside the parent",
+      status: "todo",
+      parentId: grandparentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: besideId, blockedIssueId: subtaskId });
+
+    expect((await attentionById()).get(parentId)).toMatchObject({
+      state: "needs_attention",
+      unresolvedBlockerCount: 2,
+      attentionBlockerCount: 1,
+      directBlockerIssueId: subtaskId,
+      terminalBlockerIssueId: besideId,
+    });
+  });
+
   it("still flags a parent whose sibling subtasks block each other", async () => {
     const { companyId, parentId, blockedIssue, attentionById } = await parentWithRunningBlocker("PBG");
     const firstId = await blockedIssue("PBG-3", "First subtask", parentId);
