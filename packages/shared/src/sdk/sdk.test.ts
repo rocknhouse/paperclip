@@ -1,12 +1,21 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createInMemoryPaperclipBackend,
   paperclip,
   PaperclipError,
 } from "./index.js";
+
+// An agent run sets PAPERCLIP_* itself (its API key and company, for example), and the
+// SDK reads them. Each test starts without them and sets the ones it needs.
+beforeEach(() => {
+  for (const key of Object.keys(process.env)) if (key.startsWith("PAPERCLIP_")) vi.stubEnv(key, undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("@paperclipai/sdk", () => {
   it("resolves default company lazily and supports prefix or UUID", async () => {
