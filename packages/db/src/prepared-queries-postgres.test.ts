@@ -302,8 +302,10 @@ describe.skipIf(!support.supported)("explicit ORM prepared statements on Postgre
   async function occupyNextStatementName(db: Db) {
     const names = (await statements(db, "%")).map(row => String(row.name));
     const prefix = names.find(name => /\d$/.test(name) && !name.includes(" "))!.replace(/\d+$/, "");
-    const counters = names.filter(name => name.startsWith(prefix)).map(name => Number(name.slice(prefix.length)));
-    await db.$client.unsafe(`prepare "${prefix}${Math.max(...counters) + 1}" as select 1`, [], { prepare: false });
+    // The random part of a name can end in digits, so keep the zeros in front of the counter.
+    const counters = names.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length));
+    const next = String(Math.max(...counters.map(Number)) + 1).padStart(counters[0].length, "0");
+    await db.$client.unsafe(`prepare "${prefix}${next}" as select 1`, [], { prepare: false });
   }
 
   it("retries a pooled statement unprepared when its prepared statement cannot be created", async () => {
