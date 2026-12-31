@@ -158,14 +158,16 @@ describe("parents outside the loaded page", () => {
   });
 
   it("keeps families together while the next page looks up its parents", async () => {
+    // 200 rows take most of waitFor's default second to render, and more on a busy machine.
+    const slowRender = { timeout: 10_000 };
     const filler = Array.from({ length: 199 }, (_, index) => task(1000 + index, null, 10));
     const view = await open("view=all", [[task(9, 2, 20), ...filler], [task(7, 3, 9)]], [task(2, null, 3), task(3, null, 2)]);
-    await vi.waitFor(() => expect(view.families()[0]).toEqual(["PAP-2", "PAP-9"]));
+    await vi.waitFor(() => expect(view.families()[0]).toEqual(["PAP-2", "PAP-9"]), slowRender);
     let release = () => {};
     view.state.holdParents = new Promise<void>(resolve => { release = resolve; });
     await act(async () => view.button("Load more tasks").click());
-    await vi.waitFor(() => expect(view.state.parentRequests.at(-1)).toEqual(["task-2", "task-3"]));
+    await vi.waitFor(() => expect(view.state.parentRequests.at(-1)).toEqual(["task-2", "task-3"]), slowRender);
     expect(view.families()[0]).toEqual(["PAP-2", "PAP-9"]);
     await act(async () => release());
-  });
+  }, 30_000);
 });
